@@ -1,0 +1,84 @@
+name: lzuask-ops
+
+# Linux systemd 部署。Host 网络使采集器可访问已有的 127.0.0.1 后端，
+# 各服务仍显式监听回环地址，由现有网关提供受控访问。
+services:
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.8.0}
+    network_mode: host
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./ops/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    restart: unless-stopped
+  loki-volume-init:
+    image: alpine:3.22
+    network_mode: none
+    user: "0:0"
+    command:
+      - sh
+      - -ec
+      - mkdir -p /loki/chunks /loki/rules /loki/compactor && chown 10001:10001 /loki /loki/chunks /loki/rules /loki/compactor
+    volumes:
+      - type: volume
+        source: loki_data
+        target: /loki
+        volume:
+          nocopy: true
+  loki:
+    image: ${LOKI_IMAGE:-grafana/loki:3.6.0}
+    network_mode: host
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./ops/loki.yml:/etc/loki/loki.yml:ro
+      - type: volume
+        source: loki_data
+        target: /loki
+        volume:
+          nocopy: true
+    depends_on:
+      loki-volume-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+  alloy:
+    image: ${ALLOY_IMAGE:-grafana/alloy:v1.12.0}
+    network_mode: host
+    user: "0:0"
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./ops/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - alloy_data:/var/lib/alloy
+    restart: unless-stopped
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:12.3.0}
+    network_mode: host
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_ROOT_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3000/ops/}
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/lzuask-dashboards:ro
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  loki_data:
+  alloy_data:
+  grafana_data:

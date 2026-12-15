@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: LZU-ASK
+    folder: LZU-ASK
+    type: file
+    options:
+      path: /var/lib/lzuask-dashboards

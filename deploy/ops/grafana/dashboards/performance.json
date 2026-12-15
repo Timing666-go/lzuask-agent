@@ -1,0 +1,428 @@
+{
+  "uid": "lzuask-performance",
+  "title": "LZU-ASK 服务性能",
+  "schemaVersion": 40,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP 流量与服务器错误",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(lzuask_http_requests_total[5m]))",
+          "legendFormat": "全部",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(lzuask_http_requests_total{status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "问答流结束情况",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(lzuask_ask_outcomes_total[5m]))",
+          "legendFormat": "{{outcome}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "问答首字与总耗时 P95",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(lzuask_ask_first_text_seconds_bucket[5m])))",
+          "legendFormat": "首字",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(lzuask_ask_duration_seconds_bucket{outcome=\"done\"}[5m])))",
+          "legendFormat": "完整回答",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "依赖耗时 P95",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (dependency,operation,le) (rate(lzuask_dependency_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{dependency}} / {{operation}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "数据库连接数",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lzuask_db_connections_checked_out",
+          "legendFormat": "已占用",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "lzuask_db_connections_capacity",
+          "legendFormat": "容量",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "数据库连接获取 P95",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,stage) (rate(lzuask_db_acquire_seconds_bucket[5m])))",
+          "legendFormat": "{{stage}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "附件排队和执行",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lzuask_attachment_jobs{phase=~\"queued|parsing|indexing|retry_wait|cleaning\"}",
+          "legendFormat": "{{phase}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "附件阶段耗时 P95",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (phase,le) (rate(lzuask_attachment_stage_seconds_bucket[5m])))",
+          "legendFormat": "{{phase}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "服务内存与附件磁盘空间",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_resident_memory_bytes{job=\"lzuask-backend\"}",
+          "legendFormat": "进程内存",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "lzuask_upload_disk_free_bytes",
+          "legendFormat": "磁盘可用",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Prometheus 告警",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "lzu-prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ALERTS{alertname=~\"LzuAsk.*\"}",
+          "legendFormat": "{{alertname}} {{alertstate}}",
+          "range": true
+        }
+      ]
+    }
+  ]
+}

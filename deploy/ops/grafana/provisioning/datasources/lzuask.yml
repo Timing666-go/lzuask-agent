@@ -1,0 +1,13 @@
+apiVersion: 1
+datasources:
+  - name: LZU-ASK Metrics
+    uid: lzu-prometheus
+    type: prometheus
+    url: http://127.0.0.1:9090
+    access: proxy
+    isDefault: true
+  - name: LZU-ASK Logs
+    uid: lzu-loki
+    type: loki
+    url: http://127.0.0.1:3100
+    access: proxy

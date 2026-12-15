@@ -1,0 +1,2 @@
+{"id":"CHANNEL-L01","track":"live_fixture","input":{"text":"电池回收","scenario":"alias"},"gold":{"target_found":true,"target_sourced":true,"expanded":true}}
+{"id":"CHANNEL-L02","track":"live_empty","input":{"text":"锂电池退役回收中试","scenario":"empty"},"gold":{"names":[],"lookups":0}}

@@ -1,0 +1,37 @@
+[Unit]
+Description=LZU_ASK Agent backend (FastAPI + LangGraph)
+Documentation=file:/opt/lzuask/agent/MIGRATION-server.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+# 与旧服务同一个系统用户（/opt/lzuask 的属主），不新建账号
+User=lzu_admin
+Group=lzu_admin
+WorkingDirectory=/opt/lzuask/agent/backend
+
+# MinerU 的 CLI（mineru-kit）由 uv tool 装在 /home/lzu_admin/.local/bin，
+# systemd 默认 PATH 里没有它 —— 不补这一行，docx/pptx 附件解析会全部失败。
+Environment=PATH=/opt/lzuask/agent/backend/.venv/bin:/home/lzu_admin/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/home/lzu_admin
+Environment=PYTHONUNBUFFERED=1
+
+# 配置由 backend/.env 自己加载（pydantic-settings），不用 EnvironmentFile，
+# 避免 systemd 的 .env 解析规则（不支持行内注释等）踩坑。
+ExecStart=/opt/lzuask/agent/backend/.venv/bin/python -m app.main
+
+# 限流器在进程内，附件任务持久化在 PostgreSQL；问答流在重启时会断开
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+# 流式 SSE 需要及时 flush，不要开 systemd 的输出缓冲
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

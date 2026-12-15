@@ -1,0 +1,2 @@
+{"id":"TEAM-L01","track":"live_roles","input":{"requirement":"医学影像项目，找两位教师，一位做医学图像分割算法，一位负责临床影像诊断与验证。","count":2},"gold":{"status":"ok","plans":1,"count":2,"unique":true,"evidence":true}}
+{"id":"TEAM-L02","track":"live_clarify","input":{"requirement":"帮我组一个团队","count":2},"gold":{"status":"clarify","count":0,"tool_calls":0}}

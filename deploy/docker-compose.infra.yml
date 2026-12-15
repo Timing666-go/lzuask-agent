@@ -1,0 +1,155 @@
+# 新后端依赖的基础设施：PostgreSQL + Milvus 3.0 + Ollama
+#
+# 镜像**全部按服务器上已拉到的实际 tag** 写（不是官方示例里的 tag）：
+#   postgres:16                                        (不是 16-alpine)
+#   quay.io/coreos/etcd:v3.5.25                        (不是 v3.5.18)
+#   milvusdb/minio:RELEASE.2024-12-18T13-15-44Z        (milvusdb/ 命名空间)
+#   milvusdb/milvus:v3.0.7
+#   ollama/ollama:latest
+#
+# 为什么是 Milvus 3.0 而不是 2.5：项目锁的是 pymilvus 3.0.3 + langchain-milvus 0.4.0，
+# 大版本要和服务端对齐；3.0 的 standalone 还多了一个一次性 chown 容器
+# （milvus-volume-init），少了它 standalone 会起不来 —— 官方 compose 里有，这里保留。
+#
+# 端口：只把 19530/15432/11434 绑到 127.0.0.1，其余（etcd/minio）只在容器内网可达，
+#       不对宿主机开任何端口。5432 已被 RAGFlow 的 infinity 占用，所以 PG 用 15432。
+#
+# 启动：cd /opt/lzuask/infra && docker compose up -d
+# 停机：docker compose stop        （不要用 down -v，会连数据卷一起删）
+
+name: lzuask-infra
+
+x-milvus-image: &milvus-image milvusdb/milvus:v3.0.7
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: lzuask-postgres
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${PG_PORT}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: lzuask-ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: 24h
+      OLLAMA_NUM_PARALLEL: 4
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.25
+    container_name: lzuask-etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    volumes:
+      - etcd:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  minio:
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    container_name: lzuask-minio
+    environment:
+      # 刻意保持官方默认值：Milvus 3.0 从 compose 里拿凭据的键名与 2.5 不同，
+      # 两边不一致会直接连不上；而 minio 不对宿主机暴露端口，只在 docker 内网可达，
+      # 改密码换来的是"可能起不来"，不值。
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    command: minio server /minio_data --console-address ":9001"
+    volumes:
+      - minio:/minio_data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # Milvus 3.0 专属：把数据卷属主改成镜像里的 milvus 用户（非 root 运行）
+  milvus-volume-init:
+    image: *milvus-image
+    container_name: lzuask-milvus-init
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        uid="$$(id -u milvus)"
+        gid="$$(id -g milvus)"
+        marker="/var/lib/milvus/.milvus-volume-owner-$${uid}-$${gid}"
+        if [ ! -e "$${marker}" ]; then
+          echo "Preparing /var/lib/milvus for $${uid}:$${gid}"
+          chown -R "$${uid}:$${gid}" /var/lib/milvus
+          touch "$${marker}"
+          chown "$${uid}:$${gid}" "$${marker}"
+        fi
+    volumes:
+      - milvus:/var/lib/milvus
+
+  milvus:
+    image: *milvus-image
+    container_name: lzuask-milvus
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      MINIO_REGION: us-east-1
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - milvus:/var/lib/milvus
+    ports:
+      - "127.0.0.1:${MILVUS_PORT}:19530"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    depends_on:
+      milvus-volume-init:
+        condition: service_completed_successfully
+      etcd:
+        condition: service_started
+      minio:
+        condition: service_started
+    restart: unless-stopped
+
+networks:
+  default:
+    name: lzuask-infra-net
+
+volumes:
+  pgdata:
+  ollama:
+  etcd:
+  minio:
+  milvus:

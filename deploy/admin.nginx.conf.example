@@ -1,0 +1,31 @@
+# 纳入站点已有的 HTTPS server 块。现有 /api/ 反代同时承载管理 API。
+location = /admin { return 308 /admin/; }
+location = /metrics { return 404; }
+
+# 若已有同名 location，沿用现有的 FastAPI 代理。
+location = /healthz {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+# 此 server 的 root 与问答前台共用 /opt/lzuask/agent/frontend/dist。
+location ^~ /admin/ {
+    try_files $uri /index.html =404;
+}
+
+location ^~ /ops/ {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+location ^~ /ops/api/live/ {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}

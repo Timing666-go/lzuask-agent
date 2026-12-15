@@ -1,0 +1,48 @@
+groups:
+  - name: lzuask
+    rules:
+      - alert: LzuAskBackendUnreachable
+        expr: up{job="lzuask-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "问答后端无法抓取"
+      - alert: LzuAskStreamFailureRateHigh
+        expr: |
+          sum(increase(lzuask_ask_outcomes_total{outcome=~"error|timeout"}[5m]))
+          / clamp_min(sum(increase(lzuask_ask_outcomes_total{outcome!="replay"}[5m])), 1) > 0.1
+          and sum(increase(lzuask_ask_outcomes_total{outcome!="replay"}[5m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "问答流失败率超过 10%"
+      - alert: LzuAskDatabasePoolBusy
+        expr: lzuask_db_connections_checked_out >= lzuask_db_connections_capacity
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "业务数据库连接池持续占满"
+      - alert: LzuAskAttachmentQueueBacklog
+        expr: sum(lzuask_attachment_jobs{phase=~"queued|retry_wait"}) > 15
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "附件等待队列持续堆积"
+      - alert: LzuAskAttachmentSamplingFailed
+        expr: lzuask_attachment_metrics_sample_ok == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "附件队列指标采样失败"
+      - alert: LzuAskUploadSpaceLow
+        expr: lzuask_upload_disk_free_bytes < 1073741824
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "附件所在磁盘剩余空间不足 1 GiB"

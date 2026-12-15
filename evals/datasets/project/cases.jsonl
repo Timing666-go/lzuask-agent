@@ -1,0 +1,5 @@
+{"id":"PROJECT-01","track":"search","input":{"query":"帮我找智能储能相关项目","plan":{"terms":["智能储能"]}},"gold":{"ids":["shanghai-2026-new-energy-storage","jinan-2026-energy-storage-challenge"],"notice":false}}
+{"id":"PROJECT-02","track":"filter","input":{"query":"只看智能储能的揭榜挂帅","plan":{"terms":["智能储能"],"kind":"enterprise_challenge"}},"gold":{"ids":["jinan-2026-energy-storage-challenge"]}}
+{"id":"PROJECT-03","track":"bookmark","input":{"query":"兰发集团","plan":{"terms":["兰发集团"]},"bookmark":true},"gold":{"ids":["lzu-lanfa-cooperation-2024"],"saved":["lzu-lanfa-cooperation-2024"],"others":[]}}
+{"id":"PROJECT-04","track":"national","input":{"query":"只看国家级项目","plan":{"national_only":true}},"gold":{"ids":[],"notice":true}}
+{"id":"PROJECT-05","track":"fallback","input":{"query":"储能系统协同优化","plan":{"terms":["储能系统协同优化"],"alternatives":["智能储能"]}},"gold":{"ids":["shanghai-2026-new-energy-storage","jinan-2026-energy-storage-challenge"],"notice":true}}

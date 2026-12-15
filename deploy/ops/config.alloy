@@ -1,0 +1,12 @@
+loki.source.journal "lzuask" {
+  matches    = "_SYSTEMD_UNIT=lzuask-agent.service"
+  max_age    = "24h"
+  labels     = { service = "lzuask-backend", source = "journal" }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}
