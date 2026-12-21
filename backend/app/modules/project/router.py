@@ -12,9 +12,9 @@ from app.infra.database import get_session
 from app.modules.auth.deps import require_current_user
 from app.modules.auth.models import User
 from app.modules.project.guides import GUIDE_ROOT
-from app.modules.project.planner import ProjectPlan, plan_query
+from app.modules.project.planner import plan_query
 from app.modules.project.schemas import ProjectKind, ProjectSearchRequest
-from app.modules.project.service import get_project, project_detail, record_project_search, search_projects, set_bookmark
+from app.modules.project.service import PROJECT_CODE, get_project, project_detail, record_project_search, search_projects, set_bookmark
 
 router = APIRouter(prefix="/api/v1/projects", tags=["接项目"])
 
@@ -50,25 +50,13 @@ async def submit_search(
     if not allowed:
         raise AppError("RATE_LIMITED", "查询过于频繁，请稍后再试。", 429, retry_after=retry_after)
     observed_at = datetime.now(timezone.utc)
-    # 已能直接命中库中原文的短关键词不额外调用规划模型。自然语言问题再交给模型。
-    simple = len(body.q) <= 10 and not re.search(
-        r"我的|本人|申报|截止|按照|按我|推荐|只看|仅限|牵头|万元|意见稿|正式|国家级.+", body.q,
+    # 编号按格式直查；自然语言即使很短也可能包含否定、时间条件或画像指代。
+    await session.rollback()
+    plan = None if PROJECT_CODE.fullmatch(body.q) else await plan_query(body.q)
+    result = await search_projects(
+        session, user_id, query=body.q, kind=body.kind, saved_only=body.saved_only, limit=20, offset=0, plan=plan,
+        store=_store(request),
     )
-    plan = ProjectPlan(terms=[body.q]) if simple else None
-    result = None
-    if plan:
-        result = await search_projects(
-            session, user_id, query=body.q, kind=body.kind, saved_only=body.saved_only, limit=20, offset=0, plan=plan,
-            store=_store(request),
-        )
-    if result is None or not result.total:
-        # 先释放认证查询占用的连接，网络等待期间不占用数据库连接池。
-        await session.rollback()
-        plan = await plan_query(body.q)
-        result = await search_projects(
-            session, user_id, query=body.q, kind=body.kind, saved_only=body.saved_only, limit=20, offset=0, plan=plan,
-            store=_store(request),
-        )
     await record_project_search(
         session, user_id, query=body.q, client_turn_id=str(body.client_turn_id), observed_at=observed_at, total=result.total, plan=plan,
     )

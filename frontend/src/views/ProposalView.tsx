@@ -173,7 +173,10 @@ export function ProposalView({ api, project, onGuard, onUnauthorized }: Proposal
       setInputs(plan?.inputs ?? saved?.inputs ?? startingInputs());
       setInitialInput(plan?.inputs ?? saved?.inputs ?? startingInputs());
       setProjectLabel(saved?.sources.find(source => source.evidence_id === "P1")?.title ?? "");
-      generation.current = null;
+      generation.current = plan?.resume_client_turn_id ? {
+        fingerprint: JSON.stringify({ outline_token: plan.outline_token, sections: plan.sections }),
+        key: plan.resume_client_turn_id,
+      } : null;
       const refs = plan?.attachments ?? saved?.attachments ?? [];
       setMaterials(await Promise.all(refs.map(async item => {
         try {

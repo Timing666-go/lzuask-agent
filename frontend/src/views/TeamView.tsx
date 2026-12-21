@@ -46,13 +46,13 @@ export function TeamView({ api, colleges, onUnauthorized }: TeamViewProps) {
     setProgress([]);
     setProgressOpen(false);
     try {
-      const request = {
+      const input = {
         requirement: brief,
         plan_count: planCount,
         college: college || null,
         existing_capabilities: existingCapabilities.trim(),
-        ...await session.requestContext(),
       };
+      const request = { ...input, ...await session.requestContext(input) };
       if (operation.signal.aborted) return;
       const result = api.recommendTeamStream
         ? await api.recommendTeamStream(request, {
@@ -83,6 +83,7 @@ export function TeamView({ api, colleges, onUnauthorized }: TeamViewProps) {
   }
 
   function showTurn(turn: ConversationTurn | null) {
+    session.selectRetry(turn);
     const input = turn?.workflow_input;
     const teamInput = input && !("purpose" in input) ? input : null;
     const result = turn?.workflow_result;

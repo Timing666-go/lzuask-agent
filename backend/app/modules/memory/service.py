@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_runtime import record as observe_profile
 from app.core.exceptions import AppError
 from app.modules.auth.service import lock_active_account
-from app.modules.memory.episodes import EPISODE_CLEAR_EVENT, invalidate_episodes
+from app.modules.memory.episodes import EPISODE_CLEAR_EVENT
 from app.modules.memory.extraction import (
     extract_candidates,
     filter_candidates,
@@ -164,7 +164,6 @@ async def consolidate(
     if (clear or clear_episodes) and event > field_events.get(EPISODE_CLEAR_EVENT, ""):
         # 记录截止版本，清空时仍在生成或稍后才入库的更早轮次也无法重新进入记忆。
         field_events[EPISODE_CLEAR_EVENT] = event
-        await invalidate_episodes(session, user_id, source)
         applied = True
     by_field: dict[MemoryField, list[MemoryCandidate]] = {}
     for edit in edits:

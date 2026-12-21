@@ -54,7 +54,7 @@ def test_bookmark_handoff_proposal_replay_and_concurrent_edit(run_postgres, monk
                 started.set()
                 await release.wait()
             return ProposalContent(title=f"智能储能方案 {len(calls)}", sections=[ProposalSection(
-                section_id=f"s{i}", heading=item.title, markdown="已确认正文", evidence_ids=["P1"]
+                section_id=f"s{i}", heading=item.title, markdown="已确认正文，联系人13812345678", evidence_ids=["P1"]
             ) for i,item in enumerate(outline.sections, 1)]), [project]
 
         monkeypatch.setitem(app.dependency_overrides, get_session, session_dependency)
@@ -106,6 +106,7 @@ def test_bookmark_handoff_proposal_replay_and_concurrent_edit(run_postgres, monk
                 "event: progress", "event: delta", "event: done",
             ]
             draft = json.loads(first.text.split("event: done\ndata: ")[1])["draft"]
+            assert all(p["markdown"] == "已确认正文，联系人【手机隐藏】" for p in draft["sections"])
             assert [p["heading"] for p in draft["sections"]] == [c["title"] for c in chapters]
             assert draft["revision"] == 1 and draft["inputs"]["project_id"] == project_id and len(draft["attachments"]) == 2
             replay = await http.post(f"{url}/generate", json=request)
@@ -402,7 +403,8 @@ def test_project_natural_query_uses_current_topics_and_keeps_filters(run_postgre
             expanded = await search(ProjectPlan(terms=["测试未收录词"], alternatives=["智能储能"]))
             assert expanded.items and expanded.notice
             assert not (await search(ProjectPlan(use_topics=True, ignore_profile=True))).items
-            assert not (await search(ProjectPlan(national_only=True))).items
+            national = await search(ProjectPlan(national_only=True))
+            assert not national.items and "国家级" in national.notice
     run_postgres(check)
 
 
@@ -453,3 +455,36 @@ def test_initial_proposal_repairs_only_invalid_sections():
     assert [s.markdown for s in content.sections] == ["保留原文", "修复正文", "修复引用"]
     assert [s.heading for s in content.sections] == ["目标", "分工", "成果"]
     assert calls == ["ProposalContent", "Revisions", "Review", "Review"]
+
+
+def test_project_plan_years_and_negated_filters(run_postgres):
+    from app.modules.project.models import ProjectOpportunity
+    from app.modules.project.service import search_projects
+
+    async def check(_engine, factory):
+        async with factory.begin() as session:
+            project = await session.get(ProjectOpportunity, "lzu-lanfa-cooperation-2024")
+            project.year = 2024
+            await session.flush()
+
+            async def search(query, years):
+                result = await search_projects(session, "test-user", query=query, kind=None, saved_only=False,
+                                               limit=10, offset=0, plan=ProjectPlan(terms=["兰发集团"], years=years))
+                return [card.project_id for card in result.items]
+            assert await search("国家级不限，兰发集团，不限2025年", []) == [project.project_id]
+            assert await search("看前年的兰发集团", [2024]) == [project.project_id]
+            assert not await search("看去年的兰发集团", [2025])
+
+    run_postgres(check)
+
+
+def test_project_planner_keeps_intentionally_empty_filters(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.modules.project import planner
+
+    model = AsyncMock()
+    model.ainvoke.return_value = {"list_all": True, "national_only": False, "years": []}
+    monkeypatch.setattr(planner, "_planner", lambda: model)
+    plan = asyncio.run(planner.plan_query("国家级不限，也不限定在2025年，全部看看"))
+    assert plan and not plan.national_only and not plan.years
+    model.ainvoke.assert_awaited_once()

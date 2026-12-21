@@ -1,90 +1,24 @@
-import asyncio
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+"""从当前账号的会话快照读取历史教师名单，不另存回答或证据。"""
+from datetime import datetime, time, timedelta
 
-from langchain_core.documents import Document
-from langchain_milvus import Milvus
-from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
-from app.core.config import settings
-from app.core.logging import get_logger
-from app.infra.database import AsyncSessionFactory
 from app.modules.conversation.models import Conversation, ConversationTurn
-from app.modules.memory.models import UserMemoryEpisode, UserMemoryProfile
-from app.modules.memory.schemas import MemoryEpisode, MemorySource
+from app.modules.memory.models import UserMemoryProfile
+from app.modules.memory.schemas import CAMPUS_TZ, MemoryEpisode, MemorySource, TeacherHistoryQuery
 
-logger = get_logger(__name__)
 EPISODE_CLEAR_EVENT = "teacher_episodes"
-_SEARCH_TIMEOUT = 3.0
 _RECALL_LIMIT = 12
-_RRF_K = 60
 
 
-class EpisodeIndex:
-    def __init__(self, store: Milvus) -> None:
-        self.store = store
-
-    async def put(self, user_id: str, episode: MemoryEpisode) -> None:
-        # Milvus 只存教师查阅事件的检索文本。原会话与有效版本仍由 PostgreSQL 决定。
-        selected = "指定查阅 " + "、".join(episode.selected_teachers) if episode.selected_teachers else ""
-        text = "\n".join((*episode.teachers, selected, *episode.evidence))
-        metadata = {"user_id": user_id}
-        if await self.store.aclient.has_collection(self.store.collection_name):
-            await self.store.aupsert(
-                ids=[episode.episode_id], documents=[Document(page_content=text, metadata=metadata)],
-            )
-        else:
-            await self.store.aadd_texts([text], metadatas=[metadata], ids=[episode.episode_id])
-
-    async def remove(self, episode_id: str) -> None:
-        client = self.store.aclient
-        if await client.has_collection(self.store.collection_name):
-            await client.delete(self.store.collection_name, ids=[episode_id])
-
-    async def search(self, user_id: str, question: str) -> list[str]:
-        client = self.store.aclient
-        collection = self.store.collection_name
-        # 两路召回在 Milvus 内都先按账号过滤，SQL 回查时再校验归属和版本。
-        escaped_user = user_id.replace("\\", "\\\\").replace('"', '\\"')
-        account_filter = f'user_id == "{escaped_user}"'
-        query = question[:400]
-        try:
-            async with asyncio.timeout(_SEARCH_TIMEOUT):
-                if not await client.has_collection(collection):
-                    return []
-        except Exception as exc:
-            logger.warning("memory_episode_index_unavailable", error_type=type(exc).__name__)
-            return []
-
-        async def lane(field: str, metric: str, *, dense: bool) -> list[str]:
-            try:
-                async with asyncio.timeout(_SEARCH_TIMEOUT):
-                    data = await self.store.embedding_func.aembed_query(query) if dense else query
-                    rows = await client.search(
-                        collection, data=[data], anns_field=field, filter=account_filter,
-                        search_params={"metric_type": metric, "params": {}}, limit=_RECALL_LIMIT,
-                        timeout=_SEARCH_TIMEOUT, consistency_level="Strong",
-                    )
-                    return list(dict.fromkeys(str(hit["id"]) for hit in (rows[0] if rows else [])))
-            except Exception as exc:
-                logger.warning("memory_episode_recall_failed", field=field, error_type=type(exc).__name__)
-                return []
-
-        bm25, dense = await asyncio.gather(
-            lane("sparse", "BM25", dense=False), lane("dense", "L2", dense=True),
-        )
-        scores: dict[str, float] = defaultdict(float)
-        for ranking in (bm25, dense):
-            for rank, episode_id in enumerate(ranking, start=1):
-                scores[episode_id] += 1 / (_RRF_K + rank)
-        return sorted(scores, key=scores.__getitem__, reverse=True)
-
-
-def _from_turn(episode_id: str, turn: ConversationTurn) -> MemoryEpisode | None:
+def _from_turn(turn: ConversationTurn, *, recommendations_only: bool) -> MemoryEpisode | None:
     teachers: dict[str, str] = {}
-    evidence: list[str] = []
     cited_ids = set(turn.teacher_ids or [])
+    snapshot = turn.request_snapshot or {}
+    if recommendations_only:
+        cited_ids.intersection_update(snapshot.get("displayed_recommendation_ids") or [])
     for citation in turn.citations or []:
         teacher_id = citation.get("teacher_id")
         if citation.get("source_type") != "teacher" or teacher_id not in cited_ids or teacher_id in teachers:
@@ -93,120 +27,67 @@ def _from_turn(episode_id: str, turn: ConversationTurn) -> MemoryEpisode | None:
         if not title:
             continue
         teachers[teacher_id] = title
-        excerpt = " ".join(str(citation.get("excerpt") or "").split())[:96]
-        if excerpt:
-            evidence.append(excerpt)
         if len(teachers) == 6:
             break
-    if not teachers:
+    if not teachers or not turn.attempt_id:
         return None
-    filters = set((turn.request_snapshot or {}).get("filter_teacher_ids") or ())
+    filters = set(snapshot.get("filter_teacher_ids") or ())
     return MemoryEpisode(
-        episode_id, turn.created_at, tuple(teachers.values()),
-        tuple(title for teacher_id, title in teachers.items() if teacher_id in filters), tuple(evidence),
+        turn.attempt_id, turn.created_at, tuple(teachers.values()),
+        tuple(title for teacher_id, title in teachers.items() if teacher_id in filters),
     )
 
 
-async def read_active_episodes(
-    session: AsyncSession,
-    episode_ids: list[str],
-    *,
-    user_id: str | None = None,
-    exclude_conversation_id: str = "",
-) -> dict[str, tuple[str, MemoryEpisode]]:
-    if not episode_ids:
-        return {}
+async def read_teacher_history(
+    session: AsyncSession, *, user_id: str, query: TeacherHistoryQuery,
+    conversation_id: str, previous_refs: list[str] | None = None,
+) -> tuple[MemoryEpisode, ...]:
+    # 只回读本账号明确允许回顾的成功轮次。旧版的 episode 引用仍然按 attempt_id 校验。
+    turn = ConversationTurn
     statement = (
-        select(
-            UserMemoryEpisode.episode_id, Conversation.user_id, ConversationTurn,
-            UserMemoryProfile.field_events[EPISODE_CLEAR_EVENT].astext,
-        )
-        .select_from(UserMemoryEpisode)
-        .join(ConversationTurn, ConversationTurn.id == UserMemoryEpisode.turn_id)
-        .join(Conversation, Conversation.conversation_id == ConversationTurn.conversation_id)
+        select(turn, UserMemoryProfile.field_events[EPISODE_CLEAR_EVENT].astext)
+        .options(load_only(turn.id, turn.attempt_id, turn.created_at, turn.teacher_ids, turn.citations, turn.request_snapshot))
+        .join(Conversation, Conversation.conversation_id == turn.conversation_id)
         .outerjoin(UserMemoryProfile, UserMemoryProfile.user_id == Conversation.user_id)
         .where(
-            UserMemoryEpisode.episode_id.in_(episode_ids),
-            UserMemoryEpisode.episode_id == ConversationTurn.attempt_id,
-            ConversationTurn.status == "answered",
+            Conversation.user_id == user_id, Conversation.module == "ask",
+            turn.status == "answered", turn.attempt_id.is_not(None),
+            turn.request_snapshot["teacher_history_enabled"].as_boolean().is_(True),
         )
     )
-    if user_id is not None:
-        statement = statement.where(Conversation.user_id == user_id)
-    if exclude_conversation_id:
-        statement = statement.where(Conversation.conversation_id != exclude_conversation_id)
+    if query.other_conversation and conversation_id:
+        statement = statement.where(Conversation.conversation_id != conversation_id)
+    if query.recommendations_only:
+        statement = statement.where(func.jsonb_array_length(turn.request_snapshot["displayed_recommendation_ids"]) > 0)
 
-    active = {}
-    for episode_id, owner, turn, cutoff in await session.execute(statement):
-        if cutoff and MemorySource(turn.created_at, turn.id).order <= cutoff:
-            continue
-        episode = _from_turn(episode_id, turn)
-        if episode is not None:
-            active[episode_id] = (owner, episode)
-    return active
-
-
-async def invalidate_episodes(session: AsyncSession, user_id: str, source: MemorySource) -> None:
-    old_turns = (
-        select(ConversationTurn.id)
-        .join(Conversation, ConversationTurn.conversation_id == Conversation.conversation_id)
-        .where(
-            Conversation.user_id == user_id,
-            or_(
-                ConversationTurn.created_at < source.observed_at,
-                and_(
-                    ConversationTurn.created_at == source.observed_at,
-                    ConversationTurn.id <= (source.turn_id or 0),
-                ),
-            ),
-        )
-    )
-    await session.execute(
-        update(UserMemoryEpisode).where(UserMemoryEpisode.turn_id.in_(old_turns)).values(index_due_at=func.now())
-    )
-
-
-async def process_one_episode(
-    factory: async_sessionmaker[AsyncSession], index: EpisodeIndex,
-) -> bool:
-    async with factory.begin() as session:
-        row = await session.scalar(
-            select(UserMemoryEpisode)
-            .where(or_(
-                UserMemoryEpisode.index_due_at <= func.now(),
-                and_(UserMemoryEpisode.index_due_at.is_(None), UserMemoryEpisode.turn_id.is_(None)),
+    ids = None
+    if previous_refs is not None:
+        # 跨天重试时不重新计算“昨天”，也不引入后来新增的结果。
+        ids = [ref.removeprefix("episode:") for ref in previous_refs if ref.startswith("episode:")]
+        if not ids:
+            return ()
+        statement = statement.where(turn.attempt_id.in_(ids))
+    else:
+        if query.mode == "dates":
+            start = datetime.combine(query.start_date, time.min, CAMPUS_TZ)
+            end = datetime.combine(query.end_date, time.min, CAMPUS_TZ) + timedelta(days=1)
+            statement = statement.where(turn.created_at >= start, turn.created_at < end)
+        if query.topic:
+            statement = statement.where(or_(
+                turn.question.icontains(query.topic, autoescape=True),
+                turn.answer_text.icontains(query.topic, autoescape=True),
             ))
-            .order_by(UserMemoryEpisode.index_due_at.nulls_first(), UserMemoryEpisode.episode_id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-        if row is None:
-            return False
-        active = (await read_active_episodes(session, [row.episode_id])).get(row.episode_id)
-        # 单个事件持有行锁至索引操作完成，避免另一个 Worker 同时索引和删除同一版本。
-        # 索引操作可重复执行，失败保留任务，下次处理仍先检查原会话。
-        try:
-            async with asyncio.timeout(settings.rag.query_timeout_seconds):
-                if active is None:
-                    await index.remove(row.episode_id)
-                    await session.delete(row)
-                else:
-                    await index.put(*active)
-                    row.index_due_at = None
-        except Exception as exc:
-            logger.warning("memory_episode_index_failed", error_type=type(exc).__name__)
-            row.index_due_at = datetime.now(timezone.utc) + timedelta(seconds=15)
-    return True
+        statement = statement.order_by(turn.created_at.desc(), turn.id.desc()).limit(_RECALL_LIMIT)
 
-
-async def run_episode_worker(stop: asyncio.Event, index: EpisodeIndex) -> None:
-    while not stop.is_set():
-        try:
-            if await process_one_episode(AsyncSessionFactory, index):
-                continue
-        except Exception as exc:
-            logger.warning("memory_episode_worker_unavailable", error_type=type(exc).__name__)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=1)
-        except TimeoutError:
-            pass
+    active: dict[str, MemoryEpisode] = {}
+    for row, cutoff in await session.execute(statement):
+        if cutoff and MemorySource(row.created_at, row.id).order <= cutoff:
+            continue
+        episode = _from_turn(row, recommendations_only=query.recommendations_only)
+        if episode:
+            active[episode.episode_id] = episode
+            if ids is None and query.mode == "latest":
+                break
+    if ids is not None:
+        return tuple(active[key] for key in ids if key in active)
+    return tuple(active.values())

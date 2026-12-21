@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import asdict
 from hashlib import blake2b
 from typing import Annotated, Any
 
@@ -15,6 +16,7 @@ from pydantic import Field
 from app.core.exceptions import AppError
 from app.core.config import settings
 from app.core.tool_retry import retry_read
+from app.modules.conversation.recovery import Step
 from app.infra.faculty_db import faculty_repo
 from app.modules.team.schemas import (
     Candidate, Role, ShortText, TeacherID, TeamEvidence, TeamRunContext, TeamState,
@@ -104,8 +106,12 @@ async def search_teacher_evidence(
     await ctx.emit("lookup_started", **activity)
     request = state["request"]
     scope = TeacherScope(request.college)
+    # 调用 ID 在重试时可能变化，用岗位与实际检索参数标识同一份工作。
+    key = blake2b(json.dumps([role, question, teacher_id, limit], sort_keys=True).encode(), digest_size=16)
+    checkpoint = Step(f"team.search.{role_id}.{key.hexdigest()}")
+    saved = checkpoint.load()
     try:
-        result = await retry_read(
+        result = None if saved is not None else await retry_read(
             "team.search_teacher_evidence",
             lambda: ctx.retriever.retrieve_teachers(
                 queries=[question], college=scope.college,
@@ -123,15 +129,27 @@ async def search_teacher_evidence(
             "role_id": role_id, "status": "error", "error_code": exc.code, "error": exc.message,
             "retryable": False, "suggested_action": "优先使用已有候选，证据不足时保留空缺。",
         })})
-    if result.incomplete:
+    incomplete = bool(result and result.incomplete)
+    if incomplete:
         ctx.incomplete = True
     ctx.searches_completed += 1
 
-    ids = list(dict.fromkeys([*request.existing_teacher_ids, *(item.teacher_id for item in result.chunks)]))
+    # 只缓存候选 ID 和证据，恢复时按当前目录、学院和已有成员重新核对。
+    chunks = result.chunks if result else []
+    candidate_ids = [entry["id"] for entry in saved["items"]] if saved else [c.teacher_id for c in chunks]
+    ids = list(dict.fromkeys([*request.existing_teacher_ids, *candidate_ids]))
     records = await asyncio.to_thread(faculty_repo.get_teachers_by_ids, ids)
     excluded = {teacher_identity(records[tid]) for tid in request.existing_teacher_ids if tid in records}
     candidates: dict[str, Candidate] = {}
-    for row in result.chunks:
+    if saved:
+        for entry in saved["items"]:
+            teacher = records.get(entry["id"])
+            if teacher and scope.allows(teacher) and teacher_identity(teacher) not in excluded:
+                candidates[entry["id"]] = {
+                    "teacher": teacher,
+                    "chunks": {item["chunk_id"]: TeamEvidence(**item) for item in entry["chunks"]},
+                }
+    for row in chunks:
         teacher = records.get(row.teacher_id)
         if teacher is None or not scope.allows(teacher) or teacher_identity(teacher) in excluded:
             continue
@@ -145,7 +163,7 @@ async def search_teacher_evidence(
             row.parent_id, row.teacher_id, " > ".join(row.section_path) or "教师资料", excerpts[0], row.source_url,
         ))
 
-    if not teacher_id and len(candidates) < limit:
+    if not saved and not teacher_id and len(candidates) < limit:
         fallback = await asyncio.to_thread(
             faculty_repo.search_teachers, college=scope.college, keyword=question,
             limit=limit + len(excluded),
@@ -157,10 +175,15 @@ async def search_teacher_evidence(
             if len(candidates) >= limit:
                 break
 
+    if not incomplete and saved is None:
+        await checkpoint.save({"items": [
+            {"id": tid, "chunks": [asdict(chunk) for chunk in candidate["chunks"].values()]}
+            for tid, candidate in candidates.items()
+        ]})
     with_evidence = sum(bool(item["chunks"]) for item in candidates.values())
     await ctx.emit(
         "lookup_finished", **activity, candidates=len(candidates),
-        with_evidence=with_evidence, incomplete=result.incomplete,
+        with_evidence=with_evidence, incomplete=incomplete,
     )
     return Command(update={
         "candidates": {role_id: candidates},

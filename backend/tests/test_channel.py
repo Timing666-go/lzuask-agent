@@ -50,7 +50,7 @@ class FakeModel:
             drafts = [
                 CompanyDraft(
                     company_name=OPERATOR, business_scope="动力电池回收和材料再生", parent_group=PARENT,
-                    source_ids=[business, 99],
+                    parent_quote=f"{CHILD_NAME}（以下简称“{OPERATOR}”）是{PARENT}旗下子公司", source_ids=[business, 99],
                 ),
                 CompanyDraft(company_name="材料未提到的公司", source_ids=[business]),
             ]
@@ -333,3 +333,15 @@ def test_channel_short_prompt_and_bounded_retry():
         assert ("本轮不足10字" in model.planning_inputs[0].text) is short
         assert len(providers.queries) == 3 and all("甘肃" in q for q in providers.queries)
         assert not result["companies"] and result["warnings"]
+
+
+def test_parent_requires_original_quote_naming_both_companies():
+    from app.modules.channel.workflow import _company_list
+
+    quote = "甲科技由乙集团持有全部权益"
+    hit = SearchHit("企业情况", BUSINESS_URL, quote + "。丙集团旗下另有多家企业。")
+    draft = CompanyDraft(company_name="甲科技", parent_group="乙集团", source_ids=[1], parent_quote=quote)
+    assert _company_list(CompanyDrafts(companies=[draft]), [hit])[0].parent_group == "乙集团"
+    for invalid in ("甲科技是乙集团子公司", "丙集团旗下另有多家企业", "乙集团持有全部权益", ""):
+        draft.parent_quote = invalid
+        assert not _company_list(CompanyDrafts(companies=[draft]), [hit])[0].parent_group

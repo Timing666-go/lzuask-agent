@@ -2,9 +2,9 @@ import asyncio
 from itertools import combinations_with_replacement
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from app.modules.ask.agent import orchestrator
 from app.modules.ask.agent.intent_router import direct_recommendation_limit
@@ -125,6 +125,8 @@ def test_recommendation_limit_caps_teacher_rows_and_citations_after_validation()
     assert result["verified_teacher_ids"] == ["named_id", "first_id", "second_id"]
     assert [c["citation_id"] for c in result["verified_citations"]] == [named, first, second]
     assert "候选教师丙" not in answer
+    unnumbered = render_recommendations(draft, offered, None, ())
+    assert "候选教师丙" in unnumbered and "本轮只找到" not in unnumbered
     assert "本轮只找到 3 位" in render_recommendations(draft, offered, 4, ())
 
 
@@ -169,3 +171,19 @@ def test_empty_recommendation_reviews_high_rank_once(monkeypatch):
     result = asyncio.run(answer({"messages": [HumanMessage(content=ctx.question)]}, SimpleNamespace(context=ctx)))
     assert send.await_count == 2 and ctx.recommended_teacher_ids == ["test1"]
     assert f"[{cid}]" in result["messages"][0].text
+
+
+def test_recommendation_count_follows_route_including_no_new_candidates(monkeypatch):
+    for query, fields in [
+        ("帮我推荐几位做图像分割的老师", {"recommend_list": True}),
+        ("原来说推荐四位老师，现在改成两位", {"recommendation_limit": 2}),
+        ("你当时说推荐四位老师，现在比较一下他们", {"recommendation_limit": None}),
+        ("举个例子，推荐四位老师是怎么匹配的？", {}),
+    ]:
+        route = AsyncMock(return_value=RouteResult(intent="academic_advisor", reason="测试", **fields))
+        monkeypatch.setattr(orchestrator.intent_router, "route", route)
+        ctx = new_context(question=query)
+        asyncio.run(orchestrator.route_node({"messages": [HumanMessage(content=query)]}, SimpleNamespace(context=ctx)))
+        assert ctx.recommendation_limit == fields.get("recommendation_limit")
+        assert ctx.wants_recommendations == bool(fields.get("recommend_list") or fields.get("recommendation_limit"))
+        route.assert_awaited_once()

@@ -147,12 +147,12 @@ export function ChannelView({ api, onUnauthorized }: ChannelViewProps) {
     setResult(null);
     setSearching(true);
     try {
-      const request = {
+      const input = {
         requirement: requirement.trim(),
         region: region.trim(),
         purpose: purpose || null,
-        ...await session.requestContext(),
       };
+      const request = { ...input, ...await session.requestContext(input) };
       const found = await api.searchChannels(request);
       session.recordTurn(request, found);
       setResult(found);
@@ -169,6 +169,7 @@ export function ChannelView({ api, onUnauthorized }: ChannelViewProps) {
   }
 
   function showTurn(turn: ConversationTurn | null) {
+    session.selectRetry(turn);
     const input = turn?.workflow_input;
     const channelInput = input && "purpose" in input ? input : null;
     const saved = turn?.workflow_result;

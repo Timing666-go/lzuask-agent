@@ -41,6 +41,7 @@ npm run build
 
 - 参考 [生产配置模板](deploy/env.production.example) 补齐 `backend/.env`。管理台写操作需要将 `ADMIN_UI_ORIGIN` 配成浏览器实际访问的 origin。可选的 `OPENALEX_API_KEY` 用于公开论文查询。
 - 首次准备基础设施可使用 [Docker Compose 模板](deploy/docker-compose.infra.yml) 和 [配套变量](deploy/infra.env.example)。已有教师索引时沿用实际集合和模型配置。
+- 教师历史回顾直接查询 PostgreSQL。升级时会从旧表 `user_memory_episodes` 迁移有效轮次标记，建议停掉旧进程后启动新版本。配置项 `MEMORY_COLLECTION_NAME` 已停用。升级不会自动删除旧表或 Milvus 集合。确认历史回顾正常、旧进程已全部退出且不再需要回滚后，可单独清理旧表和原记忆集合（默认 `lzu_memory_episodes`）。清理前按原部署配置核对集合归属，保留教师、附件和项目指南集合。
 - systemd 参考 [服务模板](deploy/lzuask-agent.service)。重启会追加会话和管理所需的数据库字段与索引。
 - Nginx 提供 SPA 回落，`/api` 代理后端并关闭 SSE 缓冲。管理台与指标部署见 [管理台说明](deploy/ADMIN.md)。
 

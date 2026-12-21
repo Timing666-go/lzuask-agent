@@ -8,10 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.exceptions import AppError
+from app.core.redaction import redact_fields
 from app.core.logging import get_logger
 from app.core.streaming import EmitEvent
 from app.modules.attachment.service import AttachmentService
 from app.modules.auth.service import lock_active_account
+from app.modules.conversation.recovery import execution_steps
+from app.modules.conversation.models import ConversationTurn
 from app.modules.conversation.service import ConversationService
 from app.modules.memory.context import MemorySelection
 from app.modules.memory.extraction import skip_profile
@@ -47,16 +50,30 @@ async def read_proposal(session: AsyncSession, user_id: str, conversation_id: st
     row = await session.get(ProposalRevision, (conversation_id, selected)) if selected else None
     if revision is not None and row is None:
         raise AppError("PROPOSAL_VERSION_NOT_FOUND", "这版文稿不存在。", 404)
+    outline = _outline_data(await session.get(PendingOutline, conversation_id)) if revision is None else None
+    if outline:
+        # 页面刷新也能沿用该版大纲上一次生成的幂等键，不恢复其他版本的中间稿。
+        resume_id = await session.scalar(select(ConversationTurn.client_turn_id).where(
+            ConversationTurn.conversation_id == conversation_id,
+            ConversationTurn.status.in_(("failed", "pending")),
+            ConversationTurn.request_snapshot["outline_token"].astext == outline["outline_token"],
+            ConversationTurn.request_snapshot["confirmed_outline"]["sections"] == outline["sections"],
+        ).order_by(ConversationTurn.updated_at.desc()).limit(1))
+        if resume_id:
+            outline["resume_client_turn_id"] = resume_id
+    content = row.content if row else {}
+    if row and row.kind == "generated":
+        content = redact_fields("proposal", content)
     return {
         "conversation_id": conversation_id,
         "current_revision": current,
-        "outline": _outline_data(await session.get(PendingOutline, conversation_id)) if revision is None else None,
+        "outline": outline,
         "versions": [dict(item._mapping) for item in versions],
         "draft": {
-            "revision": row.revision, "inputs": row.inputs, "sources": row.sources,
-            "attachments": row.attachments, **row.content,
+            "revision": row.revision, "inputs": row.inputs, "sources": redact_fields("proposal", row.sources),
+            "attachments": row.attachments, **content,
             "sections": [{**part, "heading": part.get("heading") or SECTION_TITLES.get(part["section_id"], part["section_id"])}
-                         for part in row.content["sections"]],
+                         for part in content["sections"]],
         } if row else None,
     }
 
@@ -128,6 +145,7 @@ async def prepare_outline(session, user_id, conversation_id, body: PlanRequest, 
         outline = Outline(sections=[OutlineItem(title=t) for t in body.requested_titles])
     else:
         outline = await generator.plan(user_id, inputs, project, materials, profile=profile)
+        outline = Outline.model_validate(redact_fields("proposal", outline.model_dump()))
 
     conv = await conversations.get_owned(user_id, conversation_id, module="proposal", for_update=True)
     row = await session.get(PendingOutline, conversation_id)
@@ -189,7 +207,8 @@ async def generate_proposal(
     turn = await conversations.start_turn(
         conv, prior, client_turn_id=client_turn_id, insertion_index=None, question=inputs.brief,
         college=inputs.college[:120], image_urls=[], attachments=attachment_refs,
-        snapshot={"confirmed_outline": outline.model_dump(), "workflow_input": input_snapshot, "base_revision": base_revision, "profile_input": profile_input},
+        snapshot={"confirmed_outline": outline.model_dump(), "outline_token": token,
+                  "workflow_input": input_snapshot, "base_revision": base_revision, "profile_input": profile_input},
     )
     assert turn.attempt_id is not None
     attempt = (conversation_id, turn.id, turn.attempt_id)
@@ -204,7 +223,10 @@ async def generate_proposal(
 
     try:
         # start_turn 已提交事务。取证和模型生成期间，数据库连接可供其他请求使用。
-        async with asyncio.timeout(settings.app.ask_timeout_seconds):
+        async with asyncio.timeout(settings.app.ask_timeout_seconds), execution_steps(
+            session, attempt, "proposal", token, base_revision, input_snapshot, outline, project,
+            [(m.attachment_id, m.index_key) for m in materials], profile.references,
+        ):
             content, evidence = await generator.generate(
                 user_id, inputs, project, materials, outline=outline, profile=profile, **({"emit": emit} if emit else {}),
             )
@@ -212,20 +234,21 @@ async def generate_proposal(
         if [(part.section_id, part.heading) for part in content.sections] != expected:
             raise AppError("OUTLINE_MISMATCH", "文稿结构与确认的大纲不一致，本次结果未保存。", 502)
         check_evidence(content, {item.evidence_id for item in evidence})
+        draft = redact_fields("proposal", content.model_dump(mode="json"))
+        sources = redact_fields("proposal", [item.model_dump(mode="json") for item in evidence])
         await conversations.get_owned(user_id, conversation_id, module="proposal", for_update=True)
         current = await _current_revision(session, conversation_id)
         revision = await _next_revision(session, conversation_id)
         session.add(ProposalRevision(
             conversation_id=conversation_id, revision=revision, base_revision=base_revision,
             kind="generated", became_current=current == base_revision,
-            content=content.model_dump(mode="json"), inputs=input_snapshot,
-            sources=[item.model_dump(mode="json") for item in evidence], attachments=attachment_refs,
+            content=draft, inputs=input_snapshot, sources=sources, attachments=attachment_refs,
         ))
         pending = await session.get(PendingOutline, conversation_id, populate_existing=True)
         if pending and pending.token == token:
             await session.delete(pending)
         # 文稿版本和受 attempt_id 保护的轮次结果在同一事务提交。
-        saved = await conversations.finish_turn(*attempt, status="answered", answer_text=content.title,
+        saved = await conversations.finish_turn(*attempt, status="answered", answer_text=draft["title"],
                                                workflow_result={"revision": revision},
                                                learn_user_memory=bool(profile_input) and not ignore_profile)
         if not saved:

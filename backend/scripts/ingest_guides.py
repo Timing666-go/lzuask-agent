@@ -138,7 +138,7 @@ async def main():
     if not paths:
         parser.error("目录下没有 PDF 或 DOCX")
     rag = settings.rag
-    if rag.project_collection in {rag.teacher_collection, rag.attachment_collection, rag.memory_collection}:
+    if rag.project_collection in {rag.teacher_collection, rag.attachment_collection}:
         parser.error("项目索引必须使用独立集合")
     try:
         await ensure_schema(engine)

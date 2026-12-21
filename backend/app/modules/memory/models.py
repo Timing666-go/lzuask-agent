@@ -32,16 +32,3 @@ class UserMemoryJob(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     # 缓存过滤后的候选变更。None 表示还未提取，空列表表示已提取但没有可写内容。
     candidates: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
-
-
-class UserMemoryEpisode(Base):
-    __tablename__ = "user_memory_episodes"
-    __table_args__ = (Index("ix_user_memory_episodes_due", "index_due_at"),)
-
-    # 一次成功回答的 attempt_id 同时是事件版本和 Milvus 主键。
-    episode_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    # 删除会话后保留待清理的索引 ID。还原事件正文时始终回查原会话及归属。
-    turn_id: Mapped[int | None] = mapped_column(
-        ForeignKey("conversation_turns.id", ondelete="SET NULL"), index=True,
-    )
-    index_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())

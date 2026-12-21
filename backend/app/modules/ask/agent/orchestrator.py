@@ -10,11 +10,12 @@ from langgraph.types import Command
 
 from app.modules.ask.agent.academic_advisor import init_academic_advisor
 from app.modules.ask.agent.chitchat import init_chitchat_agent
-from app.modules.ask.agent.intent_router import direct_recommendation_limit, intent_router
+from app.modules.ask.agent.intent_router import intent_router
 from app.modules.ask.agent.schemas import Intent, LzuAgentContext, LzuAgentState, RouteResult
 from app.modules.ask.agent.tools import register_directory_teacher
 from app.modules.ask.agent.verifier import verifier_node
 from app.core.exceptions import AppError
+from app.modules.conversation.recovery import Step
 from app.core.logging import get_logger
 from app.core.model_context import select_excerpt
 from app.infra.faculty_db import faculty_repo
@@ -64,8 +65,9 @@ def _resolve_teacher_lookups(
     context.named_teacher_ids = tuple(matched)
     if result.recommend_only_if_missing and matched and not missing:
         context.recommendation_limit = None
-    elif result.additional_request or context.recommendation_limit is not None:
-        if context.recommendation_limit is not None:
+        context.recommend_list = False
+    elif result.additional_request or context.wants_recommendations:
+        if context.wants_recommendations:
             for teacher in matched.values():
                 register_directory_teacher(context.collector, teacher)
         return ""
@@ -86,7 +88,9 @@ def _apply_task_constraints(result: RouteResult, ctx: LzuAgentContext) -> None:
         ctx.paper_year_from = None
         previous = {}
         ctx.previous_teacher_ids = ()
-    follow_up = result.follow_up or result.reuse_previous_teacher or result.exclude_previous_recommendations
+    follow_up = result.teacher_history is None and (
+        result.follow_up or result.reuse_previous_teacher or result.exclude_previous_recommendations
+    )
     if not follow_up or result.new_topic or result.clear_college_filter or result.college_filter or result.paper_year_from is not None:
         ctx.constraint_source_turn_id = None
     if result.clear_college_filter:
@@ -139,12 +143,8 @@ async def route_node(
     }
 
     explicit_academic = ctx.mode in ("rag", "mixed") or bool(ctx.teacher_scope.college or ctx.teacher_scope.teacher_ids)
-    direct_limit = direct_recommendation_limit(user_query)
     prev_ai = _find_previous_ai_message(messages)
     prev_question = messages[-3].text if len(messages) >= 3 else ""
-    if ctx.needs_teacher_history:
-        # 跨会话指代交由查证节点处理，避免路由误把当前会话上一位老师当成目标。
-        prev_ai = prev_question = ""
     att_info = (
         "、".join(ctx.attachment_filenames) if ctx.attachment_filenames else "无"
     )
@@ -157,14 +157,16 @@ async def route_node(
         f"上一轮AI回复：{select_excerpt(prev_ai, user_query, 900)}\n"
         f"上一轮结构化条件（仅延续任务时继承）：{ctx.previous_constraints}"
     )
-    if not (prev_ai or prev_question or ctx.previous_constraints or ctx.needs_teacher_history
+    if not (prev_ai or prev_question or ctx.previous_constraints
             or ctx.attachment_filenames or ctx.image_ids):
         route_context = ""
-    result = await intent_router.route(
+    routing = Step("ask.route", route_context)
+    saved = routing.load()
+    result = RouteResult.model_validate(saved) if saved else await intent_router.route(
         query=user_query,
         context=route_context,
         allow_social_shortcut=not (
-            ctx.image_ids or explicit_academic or ctx.needs_teacher_history or ctx.memory.profile or ctx.memory.episodes
+            ctx.image_ids or explicit_academic or ctx.memory.profile or ctx.memory.episodes
         ),
     )
 
@@ -183,6 +185,8 @@ async def route_node(
             goto=END,
         )
 
+    if result.intent == "academic_advisor" and not result.profile_action:
+        await routing.save(result.model_dump(mode="json"))
     _apply_task_constraints(result, ctx)
     ctx.new_topic = result.new_topic
     explicit_academic = explicit_academic or bool(ctx.teacher_scope.college)
@@ -203,6 +207,12 @@ async def route_node(
             goto=END,
         )
 
+    history = result.teacher_history
+    if history and ctx.mode != "general" and not ctx.skip_memory and not ctx.teacher_scope.teacher_ids:
+        ctx.needs_teacher_history = True
+        if history.evidence in user_query and ctx.load_teacher_history:
+            episodes = await ctx.load_teacher_history(history)
+            ctx.memory = select_memory(MemorySelection(ctx.memory.profile, episodes, ctx.memory.response_preferences))
     if ctx.needs_teacher_history and not ctx.memory.episodes and not ctx.teacher_scope.teacher_ids:
         reply = "目前没有找到能确定是哪几位老师的历史记录。告诉我老师的姓名或当时的研究方向，我可以继续帮你查。"
         get_stream_writer()(("delta", {"text": reply}))
@@ -226,12 +236,9 @@ async def route_node(
         workflow = "chitchat"
     if workflow == "academic_advisor":
         ctx.directory_only = result.directory_only
-        ctx.cross_check = (
-            result.cross_check or len(result.teacher_lookups) > 1
-            or ("既" in user_query and "又" in user_query)
-            or any(word in user_query for word in ("同时满足", "同时研究", "同属一人"))
-        )
-        ctx.recommendation_limit = direct_limit if ctx.teacher_scope.teacher_ids else direct_limit or result.recommendation_limit
+        ctx.cross_check = result.cross_check or len(result.teacher_lookups) > 1
+        ctx.recommend_list = result.recommend_list
+        ctx.recommendation_limit = result.recommendation_limit
         # 路由只选字段名，字段的有效取值来自当前账号的已保存画像。
         if ctx.profile_candidates and result.profile_fields:
             profile = select_teacher_profile(ctx.profile_candidates, user_query, fields=result.profile_fields)

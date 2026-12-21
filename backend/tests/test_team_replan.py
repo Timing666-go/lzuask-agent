@@ -54,7 +54,8 @@ def _draft(count):
 
 
 class FakeModel:
-    def __init__(self, drafts, review=KEEP, *, repeat_search=False):
+    def __init__(self, drafts, review=KEEP, *, repeat_search=False, role_plan=None):
+        self.role_plan = role_plan
         self.drafts = iter(drafts)
         self.review = review
         self.repeat_search = repeat_search
@@ -73,7 +74,7 @@ class FakeModel:
             payload = json.loads(messages[-1].text.partition("\n\n【本轮文档摘录】")[0])
             self.calls.append((schema, payload))
             if schema is RolePlan:
-                return {"roles": ROLES[:payload["count"]]}
+                return self.role_plan if self.role_plan is not None else {"roles": ROLES[:payload.get("count", 3)]}
             if schema is GapReview:
                 return self.review
             assert schema is EvidenceRanking
@@ -373,11 +374,43 @@ def test_invalid_gap_review_preserves_the_validated_draft(run_team, review):
     ("已有团队，不用再补四位老师", 3),
     ("不需要 4 位老师，找两位即可", 2),
     ("每套方案人数为 4", 4),
+    ("已有两人，还差一位老师", 1),
+    ("已有两人，还缺一位老师", 1),
+    ("凑齐十人，已经有九人了", 1),
+    ("总共五人，已有三人", 2),
 ])
-def test_request_gets_member_count_from_explicit_text(requirement, count):
-    request = TeamRecommendRequest(requirement=requirement)
-    assert request.count == count
-    assert request.plan_count == 3
+def test_team_uses_structured_count_in_the_same_planning_call(run_team, requirement, count):
+    plan = {"roles": ROLES[:count]}
+    if count != 3:
+        plan.update(requested_count=count, count_quote=requirement)
+    model = FakeModel([_draft(count)], role_plan=plan)
+    result, ctx, _ = run_team(model, count=None, requirement=requirement)
+    assert "count" not in model.calls[0][1]
+    assert result["request"].count == len(ctx.retriever.calls) == count
+    assert result["request"].plan_count == 3
+    assert [schema for schema, _ in model.calls] == [RolePlan, EvidenceRanking]
+
+
+def test_explicit_count_overrides_model(run_team):
+    model = FakeModel([_draft(2)], role_plan={"roles": ROLES[:2], "requested_count": 4, "count_quote": "四位"})
+    result, _, _ = run_team(model, count=2, requirement="推荐四位老师")
+    assert model.calls[0][1]["count"] == result["request"].count == 2
+
+
+@pytest.mark.parametrize("count,quote", [(1, "附件提到一位"), (2, "还差一位"), (True, "还差一位")])
+def test_invalid_planned_count_cannot_start_search(run_team, count, quote):
+    model = FakeModel([], role_plan={"roles": ROLES[:1], "requested_count": count, "count_quote": quote})
+    retriever = FakeRetriever()
+    with pytest.raises(AppError) as exc:
+        run_team(model, retriever, count=None, requirement="已有两人，还差一位老师")
+    assert exc.value.code == "INVALID_TEAM_PLAN"
+    assert not retriever.calls
+
+
+def test_out_of_range_inferred_count_clarifies_before_search(run_team):
+    model = FakeModel([], role_plan={"roles": [], "requested_count": 8, "count_quote": "推荐八位老师"})
+    result, ctx, _ = run_team(model, count=None, requirement="推荐八位老师")
+    assert result["status"] == "clarify" and not ctx.retriever.calls
 
 
 def test_explicit_request_count_and_plan_limit():
@@ -385,7 +418,7 @@ def test_explicit_request_count_and_plan_limit():
     with pytest.raises(ValidationError):
         TeamRecommendRequest(requirement="智能存储", plan_count=6)
     with pytest.raises(ValidationError):
-        TeamRecommendRequest(requirement="推荐八位老师")
+        TeamRecommendRequest(requirement="智能存储", count=8)
 
 
 def _all_ranked(payload):
@@ -398,7 +431,9 @@ def _all_ranked(payload):
 def test_single_role_can_return_five_distinct_plans_from_one_search(run_team):
     retriever = FakeRetriever()
     retriever.teachers[ROLES[0]["query"]] = [f"teacher-{i}" for i in range(1, 7)]
-    model = FakeModel([_all_ranked])
+    model = FakeModel([_all_ranked], role_plan={
+        "requested_count": 1, "count_quote": "推荐一位老师", "roles": ROLES[:1],
+    })
     result, context, _ = run_team(
         model, retriever, count=None, plan_count=5, requirement="研究智能存储，请推荐一位老师",
     )

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context_budget import budgeted
 from app.core.exceptions import AppError
+from app.core.redaction import redact_fields
 from app.modules.auth.service import lock_active_account
 from app.modules.conversation.models import Conversation, ConversationTurn
 from app.modules.memory.extraction import skip_profile, value_key
@@ -20,6 +21,7 @@ from app.modules.project.planner import ProjectPlan
 from app.modules.memory.context import MemorySelection
 from app.modules.project.schemas import ProjectCard, ProjectKind, ProjectSearchResult
 
+PROJECT_CODE = re.compile(r"(?:项目\s*)?(\d+(?:[.-]\d+)+)")
 _PROJECT_KIND_TERMS: dict[str, ProjectKind] = {
     "科技计划": "program_guide",
     "合作框架": "framework_agreement",
@@ -55,7 +57,7 @@ def _card(project: ProjectOpportunity, saved: bool, terms: list[str], *, semanti
         status = "open" if project.closes_at > now else "closed"
     searchable = " ".join((project.title, project.summary, *project.tags, project.organization,
                            project.source_title, project.source_excerpt)).casefold()
-    return ProjectCard(
+    fields = dict(
         project_id=project.project_id, kind=project.kind, title=project.title, organization=project.organization,
         project_code=project.project_code, project_level=project.project_level, year=project.year,
         guide_status=project.guide_status, page_start=project.page_start, page_end=project.page_end,
@@ -65,6 +67,7 @@ def _card(project: ProjectOpportunity, saved: bool, terms: list[str], *, semanti
         source_revision=project.source_revision, published_at=project.published_at, closes_at=project.closes_at,
         status=status, saved=saved, matched_terms=[term for term in terms if term.casefold() in searchable],
     )
+    return ProjectCard.model_validate(redact_fields("project", fields))
 
 
 async def get_project(session: AsyncSession, user_id: str, project_id: str) -> ProjectOpportunity:
@@ -107,7 +110,8 @@ async def search_projects(
         if not terms:
             notice = "没有可用的研究方向，请直接填写本次研究主题。"
     filters = list(_visible(user_id))
-    if (plan and plan.national_only) or re.match(r"^(?:20\d\d年)?国家级", query):
+    national_only = plan.national_only if plan else re.match(r"^(?:20\d\d年)?国家级", query)
+    if national_only:
         filters.append(ProjectOpportunity.project_level == "国家级")
     if plan and plan.guide_status:
         filters.append(ProjectOpportunity.guide_status == plan.guide_status)
@@ -117,12 +121,15 @@ async def search_projects(
     if plan and plan.minimum_funding_wan:
         lower = ProjectOpportunity.guide_fields["funding_floor_wan"].as_integer()
         filters.append(lower >= plan.minimum_funding_wan)
-    years = re.findall(r"(?<!\d)(20\d{2})(?:\s*年|$)", query)
+    # 有模型计划时尊重空条件；GET 直查或规划失败时才按显式格式兜底。
+    years = plan.years if plan else [int(y) for y in re.findall(r"(?<!\d)(20\d{2})(?:\s*年|$)", query)]
     if years:
-        filters.append(ProjectOpportunity.year.in_([int(year) for year in years]))
-    terms = [re.sub(r"20\d{2}\s*年(?:度)?|国家级(?:项目|指南)?", "", term).strip() for term in terms]
-    terms = [term for term in terms if term and term not in years]
-    code = re.fullmatch(r"(?:项目\s*)?(\d+(?:[.-]\d+)+)", query.strip())
+        filters.append(ProjectOpportunity.year.in_(years))
+    if not plan:
+        terms = [re.sub(r"20\d{2}\s*年(?:度)?|国家级(?:项目|指南)?", "", term).strip() for term in terms]
+        year_terms = {str(year) for year in years}
+        terms = [term for term in terms if term and term not in year_terms]
+    code = PROJECT_CODE.fullmatch(query.strip())
     if code:
         filters.append(ProjectOpportunity.project_code == code[1])
         terms = []
@@ -135,7 +142,8 @@ async def search_projects(
         filters.append(ProjectOpportunity.kind == (kind or plan.kind))
     if notice:
         filters.append(literal(False))
-    if (plan and plan.open_only) or query in {"申报中", "可申报", "尚未截止"}:
+    open_only = plan.open_only if plan else query in {"申报中", "可申报", "尚未截止"}
+    if open_only:
         terms = [term for term in terms if term not in {"申报中", "可申报", "尚未截止"}]
         filters.append(ProjectOpportunity.closes_at > datetime.now(timezone.utc))
         filters.append(ProjectOpportunity.kind != "framework_agreement")
@@ -193,6 +201,8 @@ async def search_projects(
     )).all()
     items = [_card(row, is_saved, terms, semantic=row.project_id in ranks and not points)
              for row, is_saved, points in rows]
+    if national_only and not total and not notice:
+        notice = "当前条件下未找到国家级项目。可取消国家级限制后再查。"
     return ProjectSearchResult(items=items, total=total, saved_count=saved_count, notice=notice)
 
 
@@ -223,7 +233,8 @@ async def record_project_search(
         conv.updated_at = datetime.now(timezone.utc)
         session.add(turn)
         await session.flush()
-        session.add(UserMemoryJob(turn_id=turn.id))
+        if not (plan and plan.ignore_profile):
+            session.add(UserMemoryJob(turn_id=turn.id))
     await session.commit()
 
 

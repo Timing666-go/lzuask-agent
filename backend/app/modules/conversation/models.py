@@ -56,3 +56,14 @@ class ConversationTurn(Base, CreatedAtMixin, UpdatedAtMixin):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_urls: Mapped[list[str]] = mapped_column(JSONB, default=list)
     attachments: Mapped[list[dict[str, str]]] = mapped_column(JSONB, default=list)
+
+
+class TurnStep(Base):
+    """未完成轮次的内部检查点，不经会话详情接口返回。"""
+
+    __tablename__ = "conversation_turn_steps"
+
+    turn_id: Mapped[int] = mapped_column(ForeignKey("conversation_turns.id", ondelete="CASCADE"), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    signature: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)

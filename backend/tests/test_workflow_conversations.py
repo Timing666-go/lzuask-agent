@@ -23,7 +23,7 @@ PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8
 
 
 def test_workflow_conversation_round_trip_with_materials_and_follow_up(run_postgres, monkeypatch, tmp_path):
-    role = {"role_id": 1, "name": "图像分割", "task": "制定分割方案", "query": "医学影像分割"}
+    role = {"role_id": 1, "name": "图像分割", "task": "制定分割方案", "query": "医学影像分割 13812345678"}
     seen_team = []
     seen_channel = []
 
@@ -40,7 +40,7 @@ def test_workflow_conversation_round_trip_with_materials_and_follow_up(run_postg
         if body.requirement == "模拟查询失败":
             raise AppError("TEST_CHANNEL_ERROR", "模拟渠道查询失败。", 503)
         return ChannelSearchResult(companies=[ChannelCompany(
-            company_name="测试合作企业", business_scope="开放中试验证平台",
+            company_name="测试合作企业", business_scope="开放中试验证平台 test@example.com",
             sources=[CompanySource(title="公开来源", url="https://example.test/lead")],
         )])
 
@@ -98,8 +98,11 @@ def test_workflow_conversation_round_trip_with_materials_and_follow_up(run_postg
             assert wrong_attachment.status_code == 404 and wrong_attachment.json()["error"]["code"] == "ATTACHMENT_NOT_FOUND"
 
             streamed = await http.post("/api/v1/team/recommend", json=request, headers={"Accept": "text/event-stream"})
-            assert event(streamed, "progress")["roles"] == [role]
+            safe_roles = [{**role, "query": "医学影像分割 【手机隐藏】"}]
+            assert event(streamed, "progress")["roles"] == safe_roles
+            assert "13812345678" not in streamed.text
             planned = event(streamed, "done")
+            assert planned["roles"] == safe_roles
             replay = await http.post("/api/v1/team/recommend", json=request)
             assert replay.json()["data"] == planned and len(seen_team) == 1
             assert "需建立医学影像分割流程" in seen_team[0].document
@@ -110,6 +113,7 @@ def test_workflow_conversation_round_trip_with_materials_and_follow_up(run_postg
             assert team_detail["module"] == "team" and first["workflow_result"]["plans"] == planned["plans"]
             assert first["attachments"] == [{"attachment_id": attachment_id, "filename": "项目需求.md"}]
             assert first["image_urls"] == [image["url"]]
+            assert "count" not in first["workflow_input"] and planned["state"]["count"] == 1
             assert first["workflow_input"]["plan_count"] == 1 and "image_ids" not in first["workflow_input"]
 
             follow_up = await http.post("/api/v1/team/recommend", json={"requirement": "再补一位老师做验证", "conversation_id": team_id})
@@ -122,6 +126,7 @@ def test_workflow_conversation_round_trip_with_materials_and_follow_up(run_postg
                 "requirement": "找图像处理产业伙伴", "conversation_id": channel_id, "region": "甘肃", "image_ids": [image["image_id"]],
             })
             assert searched.status_code == 200, searched.text
+            assert searched.json()["data"]["companies"][0]["business_scope"] == "开放中试验证平台 test@example.com"
             assert seen_channel[0].history == [] and seen_channel[0].images == seen_team[0].images
             failed = await http.post("/api/v1/channel/search", json={"requirement": "模拟查询失败", "conversation_id": channel_id})
             assert failed.status_code == 503

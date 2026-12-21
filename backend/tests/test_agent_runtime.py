@@ -16,7 +16,6 @@ from app.modules.ask.agent.academic_advisor import _filter_calls
 from app.modules.ask.agent.evidence import pack_tool_results
 from app.modules.conversation.workflow import PlanningContext
 from app.modules.memory.context import MemorySelection, fit_memory_messages
-from app.modules.memory.episodes import EpisodeIndex
 from app.modules.memory.schemas import MemoryItem
 
 
@@ -113,28 +112,6 @@ def test_observers_task_local_skills_allowlisted():
     asyncio.run(run())
     with pytest.raises(ValueError):
         skill("../unknown")
-
-
-@pytest.mark.parametrize("failed", [None, "dense", "sparse"])
-def test_episode_real_rrf_and_degraded_lookup(failed):
-    filters = []
-    async def search(collection, *, anns_field, filter, **kwargs):
-        filters.append(filter)
-        if anns_field == failed:
-            raise TimeoutError
-        return [[{"id":v} for v in [anns_field, anns_field, "shared"]]]
-
-    client = SimpleNamespace(has_collection=AsyncMock(return_value=True), search=search)
-    store = SimpleNamespace(aclient=client, collection_name="fixture",
-                            embedding_func=SimpleNamespace(aembed_query=AsyncMock(return_value=[0.5])))
-    ids = asyncio.run(EpisodeIndex(store).search("account_A", "上次查的老师"))
-    assert filters == ['user_id == "account_A"']*2
-    assert len(ids) == len(set(ids))
-    if failed:
-        assert ids == ["dense" if failed == "sparse" else "sparse", "shared"]
-    else:
-        assert ids[0] == "shared"
-
 
 
 def test_constrained_source_tools_are_actually_unbound():

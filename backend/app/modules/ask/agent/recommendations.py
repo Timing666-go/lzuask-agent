@@ -13,7 +13,7 @@ from app.core.model_context import estimate_text_tokens, select_excerpt
 from app.modules.teacher.passages import select_teacher_excerpt
 
 
-RECOMMENDATION_PROMPT = build_system_prompt("""【按指定人数查教师和推荐】
+RECOMMENDATION_PROMPT = build_system_prompt("""【查教师和推荐】若用户未指定人数，按证据质量选择合适的人选，不凑数。
 使用本轮教师证据中的 citation_id，按相关程度从高到低填写结构化结果。
 点名教师的事实填入 named_evidence，只选择 purpose 为 named 的证据，核对用户问的字段。
 额外推荐填入 recommendations，只选择 purpose 为 recommendation 的证据。普通推荐每人一条。多条件须逐项确认同一人满足全部要求，可连续选择同一人的多个不同编号，分别摘引原文。人数按不同教师计算。
@@ -136,7 +136,7 @@ def pack_evidence(
 
 def render_recommendations(
     draft: RecommendationDraft, offered: dict[str, OfferedEvidence],
-    limit: int, missing_names: tuple[str, ...], *, cross_check: bool = False,
+    limit: int | None, missing_names: tuple[str, ...], *, cross_check: bool = False,
 ) -> str:
     def evidence_line(selection: EvidenceSelection, candidate: OfferedEvidence) -> str:
         quote = " ".join(selection.evidence_quote.split())
@@ -172,7 +172,7 @@ def render_recommendations(
             record("recommendation_drop", reason="unknown_id" if candidate is None else "named")
             continue
         teacher = candidate.teacher_id
-        if teacher not in grouped and len(grouped) >= limit:
+        if limit is not None and teacher not in grouped and len(grouped) >= limit:
             continue
         lines = grouped.setdefault(teacher, {})
         if lines and (not cross_check or cid in lines):
@@ -190,7 +190,7 @@ def render_recommendations(
 
     if not items:
         items.append("本轮资料不足，未找到有可核实依据的推荐人选。")
-    elif len(items) < limit:
+    elif limit is not None and len(items) < limit:
         items.append(f"本轮只找到 {len(items)} 位有明确证据支持的相关老师。")
     sections.append("### 推荐教师\n\n" + "\n\n".join(items))
     return "\n\n".join(sections)

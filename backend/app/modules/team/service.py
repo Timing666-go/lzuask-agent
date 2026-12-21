@@ -16,6 +16,7 @@ from app.core.tool_retry import retry_read
 from app.core.model_context import estimate_text_tokens, select_excerpt
 from app.infra.faculty_db import faculty_repo
 from app.modules.conversation.workflow import PlanningContext
+from app.modules.conversation.recovery import Step
 from app.modules.team.schemas import (
     TeamMemberRecommendation, TeamPlanOption, TeamPlanResult, TeamRecommendRequest,
     TeamRunContext, TeamTaskState,
@@ -95,7 +96,8 @@ class TeamAgentService:
             prompt += "\n已有分工：" + request.existing_capabilities
         try:
             async with asyncio.timeout(settings.app.team_timeout_seconds):
-                if active_planning.attachments:
+                # 已有同一输入的岗位规划时，无需为规划模型重新检索项目材料。
+                if active_planning.attachments and Step("team.plan").load() is None:
                     excerpts = [
                         (name, await self.project_material(request.requirement, uid, key, text))
                         for uid, name, key, text in active_planning.attachments
@@ -117,6 +119,11 @@ class TeamAgentService:
         except APIError as exc:
             raise AppError("TEAM_MODEL_FAILED", "组队模型服务暂时不可用，请稍后重试。", 502) from exc
 
+        # 超时可能仅返回重规划前的岗位快照，仍按已确认的岗位数展示。
+        if result.get("roles"):
+            state.count = len(result["roles"])
+        elif "request" in result:
+            state.count = result["request"].count
         if result["status"] == "clarify":
             return TeamPlanResult("clarify", state, [], result["clarification"])
         if result["status"] == "failed":

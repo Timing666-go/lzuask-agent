@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any, Literal
@@ -9,7 +10,7 @@ from pydantic import BaseModel, Field
 from app.core.agent_runtime import ResearchBudget
 from app.core.exceptions import AppError
 from app.modules.memory.context import MemorySelection
-from app.modules.memory.schemas import MemoryField, MemoryItem, ProfileAction
+from app.modules.memory.schemas import MemoryEpisode, MemoryField, MemoryItem, ProfileAction, TeacherHistoryQuery
 from app.modules.teacher.scope import TeacherScope
 from app.rag.retriever import HybridRRFRetriever
 
@@ -28,9 +29,11 @@ class RouteResult(BaseModel):
     reason: str = Field(description="判断该意图的简短理由")
     directory_only: bool = Field(default=False, description="用户明确要求依据校内教师档案或特定栏目作答，不调用外部论文库")
     cross_check: bool = Field(default=False, description="多条件匹配、分别举例、多位比较或同名歧义需要逐项核对证据")
+    teacher_history: TeacherHistoryQuery | None = Field(default=None, description="用户要找回的历史教师记录，普通本轮查证和当前会话指代留空")
     teacher_lookups: list[TeacherLookup] = Field(default_factory=list, max_length=12)
     additional_request: bool = Field(default=False, description="点名查询之外还有独立的请求")
     reuse_previous_teacher: bool = Field(default=False, description="明确追问上一轮选定的同一位教师或同一条档案")
+    recommend_list: bool = Field(default=False, description="用户想要一份新候选教师名单，人数可不指定")
     recommendation_limit: int | None = Field(default=None, strict=True, ge=1, description="用户明确要求推荐的教师人数上限")
     recommend_only_if_missing: bool = Field(default=False, description="仅在点名教师未查到时才推荐")
     profile_fields: list[MemoryField] | None = Field(
@@ -166,6 +169,7 @@ class LzuAgentContext:
     resolved_teacher_ids: tuple[str, ...] = ()
     named_teacher_ids: tuple[str, ...] = ()
     missing_teacher_names: tuple[str, ...] = ()
+    recommend_list: bool = False
     recommendation_limit: int | None = None
     history_teacher_ids: list[str] = field(default_factory=list)
     previous_teacher_ids: tuple[str, ...] = ()
@@ -176,6 +180,9 @@ class LzuAgentContext:
     skip_memory: bool = False
     profile_action: ProfileAction | None = None
     needs_teacher_history: bool = False
+    load_teacher_history: Callable[[TeacherHistoryQuery], Awaitable[tuple[MemoryEpisode, ...]]] | None = field(
+        default=None, repr=False,
+    )
     image_inputs: list[str] = field(default_factory=list)
     directory_only: bool = False
     cross_check: bool = False
@@ -204,6 +211,10 @@ class LzuAgentContext:
     extraction_used: bool = False
     attachment_text_cache: dict[str, str] = field(default_factory=dict, repr=False)
     constraint_source_turn_id: int | None = None
+
+    @property
+    def wants_recommendations(self) -> bool:
+        return self.recommend_list or self.recommendation_limit is not None
 
     def task_snapshot(self, turn_id: int | None = None) -> dict[str, Any]:
         return {

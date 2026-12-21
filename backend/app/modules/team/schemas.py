@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypedDict
@@ -19,43 +18,6 @@ TeacherID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 MAX_TEAM_PLANS = 5
 MAX_EVIDENCE_QUOTE_LENGTH = 320
-_COUNT_NUMBER = r"(?P<number>\d+|[零〇一二两三四五六七八九十百]+)"
-_COUNT_END = r"(?=\s*(?:$|[，、。；：！？,.;:!?）)]|负责|承担|参与|即可|就行|就好|来|做))"
-_TEACHER_NOUN = r"(?:教师|老师|导师|教授|专家|成员|人)"
-_MEMBER_UNIT = (
-    rf"(?:人(?!次|类|工)|[位名个]\s*{_TEACHER_NOUN}|"
-    rf"[位名]\s*(?:擅长|熟悉|懂|研究|从事)[^，、。；！？,.!?;\n]{{0,24}}?{_TEACHER_NOUN}|[位名]{_COUNT_END})"
-)
-_MEMBER_AMOUNT = (
-    rf"\s*{_COUNT_NUMBER}\s*{_MEMBER_UNIT}"
-)
-_MEMBER_COUNTS = (
-    # 同时有团队总人数和补员目标时，取明确要求新增的人数。
-    re.compile(rf"(?:再\s*(?:找|推荐|请|加)|还\s*(?:需(?:要)?|缺|要)|补(?:充|招|齐)?|新增(?:推荐)?){_MEMBER_AMOUNT}"),
-    re.compile(rf"人数\s*(?:为|是|[:：=])?\s*{_COUNT_NUMBER}\s*(?:{_MEMBER_UNIT}|{_COUNT_END})"),
-    re.compile(
-        rf"(?:每套(?:方案)?(?:\s*(?:需(?:要)?|要|有|包含|推荐|匹配|由))?|"
-        rf"每组(?:需(?:要)?|要)?)\s*[:：=]?\s*{_MEMBER_AMOUNT}"
-    ),
-    re.compile(
-        rf"(?<!不)(?:推荐|匹配|找(?:出)?|请|邀请|需要|想要|要|希望|给我|安排|组(?:建|成|个)?)"
-        rf"(?:一支|一个)?{_MEMBER_AMOUNT}"
-    ),
-    re.compile(rf"(?:^|[，、；。;,\n]){_MEMBER_AMOUNT}{_COUNT_END}"),
-)
-_CHINESE_COUNTS = {char: value for value, char in enumerate("零一二三四五六七八九")}
-_CHINESE_COUNTS.update({"〇": 0, "两": 2})
-_COUNT_NEGATION = re.compile(r"(?:无需|无须|不用|不必|不)(?:需要|想要|要|再|需|想){0,2}\s*$")
-
-
-def _requested_count(requirement: str) -> int | None:
-    for pattern in _MEMBER_COUNTS:
-        for match in pattern.finditer(requirement):
-            if _COUNT_NEGATION.search(requirement[:match.start()]):
-                continue
-            number = match["number"]
-            return int(number) if number.isdecimal() else _CHINESE_COUNTS.get(number, 10)
-    return None
 
 
 class TeamRecommendRequest(WorkflowRequest):
@@ -76,12 +38,6 @@ class TeamRecommendRequest(WorkflowRequest):
     def check_existing(self) -> TeamRecommendRequest:
         if len(self.existing_teacher_ids) != len(set(self.existing_teacher_ids)):
             raise ValueError("已有教师 ID 重复")
-        if "count" not in self.model_fields_set:
-            count = _requested_count(self.requirement)
-            if count is not None:
-                if not 1 <= count <= 6:
-                    raise ValueError("每套方案支持推荐 1 至 6 位教师")
-                self.count = count
         return self
 
 
@@ -96,6 +52,8 @@ class PlannedRole(BaseModel):
 class RolePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    requested_count: int | None = Field(default=None, strict=True, description="本轮需求明确的每套新增人数，未指定填 null")
+    count_quote: str = Field(default="", max_length=1000, description="支持新增人数的本轮 requirement 连续原文，未指定留空")
     roles: list[PlannedRole] = Field(max_length=6)
     clarification: str = Field(default="", max_length=180)
 

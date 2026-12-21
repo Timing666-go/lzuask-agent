@@ -56,7 +56,6 @@ async def ask(
         request.app.state.agent,
         request.app.state.stateless_agent,
         retriever=request.app.state.rag.retriever,
-        episode_index=getattr(request.app.state.rag, "episode_index", None),
     )
     stream = await service.prepare_and_stream(
         user_id=user.user_id,

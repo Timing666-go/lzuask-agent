@@ -129,7 +129,6 @@ class RAGSettings(EnvSettings):
         alias="ATTACHMENT_COLLECTION_NAME",
         default="lzu_attachments",
     )
-    memory_collection: str = Field(alias="MEMORY_COLLECTION_NAME", default="lzu_memory_episodes")
     project_collection: str = Field(alias="PROJECT_COLLECTION_NAME", default="lzu_projects")
     attachment_ttl_hours: int = Field(alias="ATTACHMENT_TTL_HOURS", default=24)
     query_timeout_seconds: float = Field(alias="RAG_QUERY_TIMEOUT_SECONDS", default=12, gt=0)

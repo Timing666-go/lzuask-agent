@@ -1,8 +1,8 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MemoryField = Literal[
     "academic_role", "discipline", "department", "research_method", "research_capability",
@@ -47,6 +47,36 @@ FIELD_LABELS: dict[MemoryField, str] = {
     "project_preference": "项目偏好",
     "response_preference": "回答偏好",
 }
+
+
+# 业务日期按北京时间解释，数据库时间戳仍使用带时区的 datetime。
+CAMPUS_TZ = timezone(timedelta(hours=8))
+
+
+class TeacherHistoryQuery(BaseModel):
+    """仅用于查找用户明确指代的历史教师，账号和会话范围由后端提供。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    evidence: str = Field(min_length=1, max_length=280, description="本轮提及以往教师的连续原话")
+    mode: Literal["latest", "dates", "topic"]
+    topic: str | None = Field(default=None, min_length=1, max_length=80, description="本轮原话中明确的历史主题或教师姓名")
+    start_date: date | None = Field(default=None, description="dates 的起始日期，含当天")
+    end_date: date | None = Field(default=None, description="dates 的结束日期，含当天")
+    other_conversation: bool = False
+    recommendations_only: bool = False
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if self.mode == "topic" and not self.topic:
+            raise ValueError("按主题回顾需要关键词")
+        if self.topic and self.topic not in self.evidence:
+            raise ValueError("历史关键词必须来自本轮引文")
+        if self.mode == "dates":
+            if not self.start_date or not self.end_date or not self.start_date <= self.end_date < date.max:
+                raise ValueError("历史日期范围无效")
+        elif self.start_date or self.end_date:
+            raise ValueError("指定日期必须按日期检索")
+        return self
 
 
 class ProfileAction(BaseModel):
@@ -118,7 +148,6 @@ class MemoryEpisode:
     occurred_at: datetime
     teachers: tuple[str, ...]
     selected_teachers: tuple[str, ...]
-    evidence: tuple[str, ...]
 
     @property
     def reference(self) -> str:

@@ -15,6 +15,8 @@ from app.core.context_budget import budgeted, node_budget
 from app.core.agent_runtime import check_input, record, schema_cost, skill
 from app.core.config import settings
 from app.core.exceptions import AppError
+from app.modules.conversation.recovery import Step
+from app.core.redaction import RedactionBuffer, redact_text
 from app.core.logging import get_logger
 from app.core.metrics import ModelMetrics
 from app.core.tool_retry import retry_read
@@ -142,7 +144,7 @@ async def _write(model, messages, schema, emit: EmitEvent | None, *, allowed: se
     sent: dict[str, str] = {}
     last_flush = 0.0
 
-    async def publish(sections: list[dict]) -> None:
+    async def publish(sections: list[dict], *, final: bool = False) -> None:
         if not emit:
             return
         for section in sections:
@@ -153,6 +155,8 @@ async def _write(model, messages, schema, emit: EmitEvent | None, *, allowed: se
                 continue
             if allowed is not None and key not in allowed:
                 continue
+            # JSON 预览是累计快照，先隐藏未确定的尾部并脱敏，再与已展示的正文做差分。
+            body = redact_text(body) if final else RedactionBuffer().feed(body)
             previous = sent.get(key, "")
             if body and body != previous:
                 # 修订阶段第一次收到某章时整章替换，其后仅发增量。
@@ -185,7 +189,7 @@ async def _write(model, messages, schema, emit: EmitEvent | None, *, allowed: se
         result = await repair_draft(json.loads(raw))
     else:
         result = schema.model_validate_json(raw)
-    await publish([part.model_dump() for part in result.sections])
+    await publish([part.model_dump() for part in result.sections], final=True)
     return result
 
 
@@ -272,10 +276,16 @@ class ProposalGenerator:
             + "\n本阶段按已确认大纲生成 Markdown 正文。逐章沿用 section_id，不增删章节。"
             "先填编号再写 markdown。用简明段落或列表，分工可用简短表格。"
         )
-        payload, evidence = await self._prepare(
-            user_id, inputs, project, materials, instruction=instruction, schema=ProposalContent,
-            outline_text=outline_text, profile_text=profile_text,
-        )
+        materials_step = Step("proposal.evidence", instruction, profile_text)
+        if saved := materials_step.load():
+            payload = saved["payload"]
+            evidence = [ProposalEvidence.model_validate(item) for item in saved["sources"]]
+        else:
+            payload, evidence = await self._prepare(
+                user_id, inputs, project, materials, instruction=instruction, schema=ProposalContent,
+                outline_text=outline_text, profile_text=profile_text,
+            )
+            await materials_step.save({"payload": payload, "sources": [e.model_dump(mode="json") for e in evidence]})
         evidence_ids = {item.evidence_id for item in evidence}
         writing_input = payload + _sources(evidence) + profile_text
 
@@ -336,13 +346,23 @@ class ProposalGenerator:
             ])
 
         try:
-            try:
-                content = await write(instruction, recover=True)
-            except ValueError as exc:
-                logger.warning("proposal_invalid_draft", error_type=type(exc).__name__)
-                await stage("regenerate")
-                content = await write(instruction + "上次格式不完整。请依次使用：" + "、".join(headings))
-            check_evidence(content, evidence_ids)
+            draft_step = Step("proposal.draft", instruction, writing_input)
+            if saved := draft_step.load():
+                content = ProposalContent.model_validate(saved)
+                check_evidence(content, evidence_ids)
+                if emit:
+                    for part in content.sections:
+                        await emit("delta", {"section_id": part.section_id, "reset": True,
+                                             "text": redact_text(part.markdown)})
+            else:
+                try:
+                    content = await write(instruction, recover=True)
+                except ValueError as exc:
+                    logger.warning("proposal_invalid_draft", error_type=type(exc).__name__)
+                    await stage("regenerate")
+                    content = await write(instruction + "上次格式不完整。请依次使用：" + "、".join(headings))
+                check_evidence(content, evidence_ids)
+                await draft_step.save(content.model_dump(mode="json"))
             await stage("reflection")
             # 审核独立对照原始资料，不将账号画像或写作计划当成事实来源。
             cited = {key for section in content.sections for key in section.evidence_ids}
@@ -353,20 +373,25 @@ class ProposalGenerator:
                 + skill("proposal-review")
             )
             # 审查输出有误时只重试审查，已验证的初稿与引用保持不变。
-            for attempt in range(2):
-                try:
-                    review = _validated_review(await self.reviewer.ainvoke(_messages(
-                        review_prompt, review_input, Review, sources=evidence, cited=cited,
-                    ), config={"callbacks": [ModelMetrics()]}, max_tokens=1100))
-                    if any(issue.section_id not in headings for issue in review.issues):
-                        raise ValueError("review targeted unknown section")
-                    break
-                except (ValueError, OutputParserException) as exc:
-                    if attempt:
-                        raise
-                    reason = exc.errors()[0]["type"] if isinstance(exc, ValidationError) else type(exc).__name__
-                    record("proposal_review_retry", reason=reason)
-                    review_prompt += "\n上次审查结构无效。只调用一次 Review，必须填 issues 数组，编号限于：" + "、".join(headings)
+            review_step = Step("proposal.review", review_prompt, review_input, evidence)
+            if saved := review_step.load():
+                review = Review.model_validate(saved)
+            else:
+                for attempt in range(2):
+                    try:
+                        review = _validated_review(await self.reviewer.ainvoke(_messages(
+                            review_prompt, review_input, Review, sources=evidence, cited=cited,
+                        ), config={"callbacks": [ModelMetrics()]}, max_tokens=1100))
+                        if any(issue.section_id not in headings for issue in review.issues):
+                            raise ValueError("review targeted unknown section")
+                        break
+                    except (ValueError, OutputParserException) as exc:
+                        if attempt:
+                            raise
+                        reason = exc.errors()[0]["type"] if isinstance(exc, ValidationError) else type(exc).__name__
+                        record("proposal_review_retry", reason=reason)
+                        review_prompt += "\n上次审查结构无效。只调用一次 Review，必须填 issues 数组，编号限于：" + "、".join(headings)
+                await review_step.save(review.model_dump(mode="json"))
             if review.issues:
                 await stage("revise")
                 allowed = {issue.section_id for issue in review.issues}

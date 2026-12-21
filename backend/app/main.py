@@ -40,7 +40,6 @@ from app.modules.channel.router import router as channel_router
 from app.modules.channel.service import ChannelService
 from app.modules.conversation.router import router as conversation_router
 from app.modules.image.router import router as image_router
-from app.modules.memory.episodes import run_episode_worker
 from app.modules.memory.worker import run_memory_worker
 from app.modules.conversation.history import stop_summaries
 from app.modules.project.router import router as project_router
@@ -90,7 +89,6 @@ async def lifespan(app: FastAPI):
                 for cloud in (False, True):
                     workers.create_task(run_attachment_worker(stop, rag.attachment_pipeline, cloud=cloud))
                 workers.create_task(run_memory_worker(stop))
-                workers.create_task(run_episode_worker(stop, rag.episode_index))
                 workers.create_task(run_account_purge(stop, checkpointer))
                 workers.create_task(run_attachment_metrics(stop))
                 try:

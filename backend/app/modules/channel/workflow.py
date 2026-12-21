@@ -2,7 +2,7 @@ import asyncio
 import json
 import re
 import unicodedata
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -25,6 +25,7 @@ from app.modules.channel.schemas import (
     SearchPlan,
 )
 from app.modules.conversation.workflow import PlanningContext
+from app.modules.conversation.recovery import Step
 
 logger = get_logger(__name__)
 
@@ -40,7 +41,6 @@ _LEGAL_ALIAS = re.compile(
     r'\s*[（(]\s*(?:以下简称|简称)\s*[“"「]?([^”"」）)]+)[”"」]?\s*[）)]'
 )
 _SPACE_AND_MARKUP = re.compile(r"[\s*]+")
-_GROUP_RELATION = re.compile(r"旗下|子公司|母公司|全资|控股|隶属")
 
 
 class ChannelState(TypedDict, total=False):
@@ -94,8 +94,9 @@ def _company_list(drafts: CompanyDrafts, hits: list[SearchHit]) -> list[ChannelC
         parent_source = next((
             hit for hit in sources if len(draft.parent_group) <= 100
             and _compact(draft.parent_group) != _compact(name)
-            and _present(draft.parent_group, f"{hit.title}\n{hit.snippet}")
-            and _GROUP_RELATION.search(f"{hit.title}\n{hit.snippet}")
+            and _present(draft.parent_group, draft.parent_quote)
+            and (_present(name, draft.parent_quote) or _present(draft.company_name, draft.parent_quote))
+            and _present(draft.parent_quote, f"{hit.title}\n{hit.snippet}")
         ), None)
         ordered_sources = [hit for hit in (need_source, parent_source) if hit is not None] + sources
         links = {
@@ -132,6 +133,9 @@ def build_channel_graph(model, providers: ChannelProviders):
     extractor = model.with_structured_output(CompanyDrafts, method="function_calling")
 
     async def plan(state: ChannelState, runtime: Runtime[PlanningContext]) -> dict:
+        checkpoint = Step("channel.plan")
+        if saved := checkpoint.load():
+            return {"plan": SearchPlan.model_validate(saved)}
         request = state["request"]
         context = runtime.context or PlanningContext()
         purpose = PURPOSES.get(request.purpose or "", "")
@@ -158,12 +162,21 @@ def build_channel_graph(model, providers: ChannelProviders):
             result = SearchPlan.model_validate(await planner.ainvoke(messages))
             if not short:
                 result.expanded_requirement = ""
+            await checkpoint.save(result.model_dump(mode="json"))
             return {"plan": result}
         except (APIError, ValueError) as exc:
             if context.document or context.documents or context.images or context.history:
                 raise AppError("CHANNEL_PLAN_FAILED", "暂时无法根据本轮材料和会话规划检索，请重试。", 502) from exc
             logger.info("channel_plan_fallback", error_type=type(exc).__name__)
             return {"plan": SearchPlan(topic=" ".join(request.requirement.split())[:80])}
+
+    async def lookup(name: str, query: str) -> list[SearchHit]:
+        checkpoint = Step(f"channel.{name}", query)
+        if saved := checkpoint.load():
+            return [SearchHit(**item) for item in saved["hits"]]
+        hits = await providers.search(query)
+        await checkpoint.save({"hits": [asdict(hit) for hit in hits]})
+        return hits
 
     async def search(state: ChannelState) -> dict:
         request, plan = state["request"], state["plan"]
@@ -173,7 +186,7 @@ def build_channel_graph(model, providers: ChannelProviders):
             "研发需求": _query(plan.topic, plan.engineering, request.region, purpose, "企业 研发 合作"),
         }
         responses = await asyncio.gather(
-            *(providers.search(query) for query in queries.values()), return_exceptions=True,
+            *(lookup(name, query) for name, query in queries.items()), return_exceptions=True,
         )
         hits: dict[str | tuple[str, str], SearchHit] = {}
         warnings = []
@@ -198,7 +211,7 @@ def build_channel_graph(model, providers: ChannelProviders):
         query = _query(plan.fallback_topic or plan.topic, request.region, PURPOSES.get(request.purpose or "", ""), "企业 官网")
         warnings = list(state["warnings"])
         try:
-            hits = await providers.search(query)
+            hits = await lookup("retry", query)
         except ChannelProviderError as exc:
             hits = []
             warnings.append(f"补查未完成：{exc}")
@@ -218,6 +231,7 @@ def build_channel_graph(model, providers: ChannelProviders):
             "按与研究主题的直接相关性排序，优先业务明确、来源清楚的企业，最多八家。"
             "企业名称用材料中出现的全称或简称，同一企业合并，集团和不同子公司区分。"
             "材料明确指出业务由子公司承担时列该子公司，明确集团关系时才填 parent_group。"
+            "填写 parent_group 时用 parent_quote 摘录同时包含双方名称及隶属关系的连续原文，否定、合作或仅共同出现时留空。"
             "business_scope 用简短中文归纳材料里的主要产品、服务或业务，未知就留空。"
             "research_need_quote 只摘录公开明确表达的研发计划、技术难题、联合攻关或开放课题需求，"
             "用一个连续的原文片段，未披露就留空。项目成果、已有业务和推测的合作点不能当成研发需求。"

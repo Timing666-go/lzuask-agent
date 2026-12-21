@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.common.responses import ok_response
 from app.core.config import settings
 from app.core.exceptions import AppError
+from app.core.redaction import redact_fields
 from app.core.streaming import EmitEvent, SSE_HEADERS, stream_events
 from app.infra.database import get_session
 from app.modules.auth.deps import require_current_user
@@ -47,7 +48,7 @@ async def recommend_team(
     async def run(emit: EmitEvent | None) -> dict:
         async def on_progress(progress: dict) -> None:
             if emit is not None:
-                await emit("progress", progress)
+                await emit("progress", redact_fields("team", progress))
 
         async def execute(planning: PlanningContext | None) -> dict:
             return asdict(await service.recommend_team(body, on_progress=on_progress, planning=planning))

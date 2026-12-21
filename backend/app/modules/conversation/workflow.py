@@ -11,9 +11,11 @@ from app.core.agent_runtime import check_input, record, schema_cost
 from app.core.context_budget import node_budget
 from app.modules.conversation.history import load_history, schedule_summary
 from app.core.exceptions import AppError
+from app.core.redaction import redact_fields
 from app.core.logging import get_logger
 from app.core.model_context import estimate_text_tokens, message_tokens, select_excerpt, with_images
 from app.modules.attachment.service import AttachmentService
+from app.modules.conversation.recovery import execution_steps
 from app.modules.conversation.schemas import WorkflowRequest
 from app.modules.conversation.service import ConversationService
 from app.modules.image.service import load_image_inputs
@@ -76,7 +78,7 @@ async def run_workflow_turn(
     if body.conversation_id is None:
         # 无会话的旧客户端仍可直接调用。长时间检索和模型调用期间不借用连接。
         await session.rollback()
-        return await execute(None)
+        return redact_fields(module, await execute(None))
 
     conversations = ConversationService(session)
     client_turn_id = str(body.client_turn_id) if body.client_turn_id else None
@@ -85,7 +87,7 @@ async def run_workflow_turn(
         turn_id=None, turn_index=None, module=module,
     )
     if prior is not None and prior.workflow_result is not None:
-        result = prior.workflow_result
+        result = redact_fields(module, prior.workflow_result)
         await session.rollback()
         return result
 
@@ -112,6 +114,8 @@ async def run_workflow_turn(
         attachments=attachment_snapshots,
     )
     workflow_input = body.model_dump(mode="json", exclude=set(WorkflowRequest.model_fields))
+    if module == "team" and "count" not in body.model_fields_set:
+        workflow_input.pop("count", None)  # 保留用户原始输入，实际人数记录在 workflow_result.state。
     conv_id = conv.conversation_id
     turn = await conversations.start_turn(
         conv, prior, client_turn_id=client_turn_id, insertion_index=None,
@@ -123,7 +127,12 @@ async def run_workflow_turn(
     assert turn.attempt_id is not None
     attempt = (conv_id, turn.id, turn.attempt_id)
     try:
-        result = await execute(context)
+        async with execution_steps(
+            session, attempt if client_turn_id else None, module, workflow_input, body.image_ids,
+            [(name, key) for _, name, key, _ in attachment_snapshots],
+            [item.text for item in context.history], context.profile.references,
+        ):
+            result = redact_fields(module, await execute(context))
         answer = summarize(result)
         saved = await conversations.finish_turn(
             *attempt, status="answered", answer_text=answer, workflow_result=result,

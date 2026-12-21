@@ -6,7 +6,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.core.agent_runtime import record
 from app.core.model_context import estimate_text_tokens, fit_messages, message_tokens
-from app.modules.memory.schemas import FIELD_LABELS, MemoryEpisode, MemoryItem
+from app.modules.memory.schemas import CAMPUS_TZ, FIELD_LABELS, MemoryEpisode, MemoryItem
 
 _PROFILE_TOKEN_LIMIT = 256
 _EPISODE_TOKEN_LIMIT = 2000
@@ -36,7 +36,7 @@ class MemorySelection:
         if self.episodes:
             data["历史教师查阅"] = [
                 {
-                    "日期": episode.occurred_at.date().isoformat(),
+                    "日期": episode.occurred_at.astimezone(CAMPUS_TZ).date().isoformat(),
                     "涉及教师": episode.teachers,
                     **({"当时指定查阅": episode.selected_teachers} if episode.selected_teachers else {}),
                 }

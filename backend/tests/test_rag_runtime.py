@@ -10,7 +10,6 @@ from app.rag import runtime
 def test_rag_lifespan_releases_open_connections(monkeypatch, fail_opening_attachment):
     teacher_collection = runtime.settings.rag.teacher_collection
     attachment_collection = runtime.settings.rag.attachment_collection
-    memory_collection = runtime.settings.rag.memory_collection
     project_collection = runtime.settings.rag.project_collection
     embeddings = object()
     stores = {}
@@ -43,8 +42,8 @@ def test_rag_lifespan_releases_open_connections(monkeypatch, fail_opening_attach
             assert rag.retriever._teacher_store is stores[teacher_collection]
             assert rag.retriever._attachment_store is stores[attachment_collection]
             assert rag.attachment_pipeline._vector_store is stores[attachment_collection]
-            assert rag.episode_index.store is stores[memory_collection]
             assert rag.project_store is stores[project_collection]
+            assert set(stores) == {teacher_collection, attachment_collection, project_collection}
             assert closed == []
 
     if fail_opening_attachment:
@@ -55,7 +54,6 @@ def test_rag_lifespan_releases_open_connections(monkeypatch, fail_opening_attach
         asyncio.run(exercise_lifespan())
         assert closed == [
             (project_collection, "async"), (project_collection, "sync"),
-            (memory_collection, "async"), (memory_collection, "sync"),
             (attachment_collection, "async"), (attachment_collection, "sync"),
             (teacher_collection, "async"), (teacher_collection, "sync"),
         ]

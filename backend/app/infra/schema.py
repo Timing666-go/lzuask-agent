@@ -47,6 +47,16 @@ async def ensure_schema(engine: AsyncEngine) -> None:
                 ADD COLUMN IF NOT EXISTS request_snapshot JSONB,
                 ADD COLUMN IF NOT EXISTS workflow_result JSONB
         """))
+        # 旧版本用独立的向量索引任务标记可回顾轮次。只迁移仍有效的版本，保留用户停用记忆的选择。
+        if await conn.scalar(text("SELECT to_regclass('user_memory_episodes') IS NOT NULL")):
+            await conn.execute(text("""
+                UPDATE conversation_turns AS t
+                SET request_snapshot = COALESCE(t.request_snapshot, '{}'::jsonb) ||
+                    '{"teacher_history_enabled": true}'::jsonb
+                FROM user_memory_episodes AS e
+                WHERE t.id = e.turn_id AND t.attempt_id = e.episode_id AND t.status = 'answered'
+                    AND NOT (COALESCE(t.request_snapshot, '{}'::jsonb) ? 'teacher_history_enabled')
+            """))
         await conn.execute(text("""
             CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_client_turn_id
                 ON conversation_turns (conversation_id, client_turn_id)

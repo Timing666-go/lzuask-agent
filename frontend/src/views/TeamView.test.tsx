@@ -87,6 +87,15 @@ it("keeps the team error inside the request form", async () => {
   expect(alert.textContent).toBe("教师查证暂时不可用。");
   expect(alert.closest("form")).toBeTruthy();
   expect(alert.className).toBe("rm-team-error");
+  const calls = vi.mocked(api.recommendTeam!).mock.calls;
+  const submit = screen.getByRole("button", { name: "生成团队方案" });
+  await user.click(submit);
+  await screen.findByRole("alert");
+  expect(calls[1][0].client_turn_id).toBe(calls[0][0].client_turn_id);
+  await user.type(screen.getByRole("textbox", { name: "项目需求" }), "优化");
+  await user.click(submit);
+  await screen.findByRole("alert");
+  expect(calls[2][0].client_turn_id).not.toBe(calls[0][0].client_turn_id);
 });
 
 it("anchors history to the shared workspace and restores keyboard focus on close", async () => {

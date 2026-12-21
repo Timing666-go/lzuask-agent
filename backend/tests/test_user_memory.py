@@ -742,3 +742,137 @@ def test_targeted_update_rejects_stale_reference_and_supports_mixed_edits(run_po
             ])
             assert {i.value for i in await read_profile(session, "test-user")} == {"光纤传感", "医学影像"}
     run_postgres(check)
+
+
+def test_routed_teacher_history_dates_retry_and_topic(run_postgres, monkeypatch):
+    from app.modules.conversation.service import ConversationService
+    from app.modules.memory.schemas import CAMPUS_TZ, TeacherHistoryQuery
+
+    question = "昨天推荐给我的那几位老师，哪位更适合我？"
+    day = datetime(2026, 5, 1, tzinfo=CAMPUS_TZ)
+    dated = TeacherHistoryQuery(
+        evidence="昨天推荐给我的那几位老师", mode="dates", start_date=day.date(), end_date=day.date(),
+        recommendations_only=True,
+    )
+
+    async def check(_engine, factory):
+        source = await create_conversation(factory)
+        dest = await create_conversation(factory)
+        selection = dated
+        seen = []
+
+        async def route(**kwargs):
+            return RouteResult(intent="academic_advisor", reason="历史追问", teacher_history=selection)
+
+        async def answer(state, runtime):
+            decision = await route_node(state, runtime)
+            ctx = runtime.context
+            if decision.goto != "academic_advisor":
+                return decision.update
+            seen.append(ctx.memory)
+            return {"verified_answer": "已复核", "route": "rag", "verified_teacher_ids": ["test"],
+                    "verified_citations": [{"teacher_id": "test", "source_type": "teacher", "title": "测试"}]}
+
+        async def add_event(i, when, name, *, displayed=True):
+            key = f"{i:032d}"
+            async with factory.begin() as session:
+                turn = ConversationTurn(
+                    conversation_id=source, turn_index=i, attempt_id=key, created_at=when,
+                    question="肺部CT" if i == 1 else "教师匹配", status="pending",
+                    request_snapshot={"displayed_recommendation_ids": ["a"] if displayed else []},
+                )
+                session.add(turn)
+                await session.flush()
+                assert await ConversationService(session).finish_turn(
+                    source, turn.id, key, status="answered", route="rag", remember_teacher_event=True,
+                    answer_text="肺部ct 影像" if i == 2 else "教师资料",
+                    teacher_ids=["a", "b"],
+                    citations=[{"source_type": "teacher", "teacher_id": "a", "title": name},
+                               {"source_type": "teacher", "teacher_id": "b", "title": "仅查阅"}],
+                )
+            return key
+
+        before = await add_event(1, day - timedelta(seconds=1), "前天")
+        target = await add_event(2, day, "张老师")
+        await add_event(3, day + timedelta(hours=20), "查档", displayed=False)
+        after = await add_event(4, day + timedelta(days=1), "今天")
+        configure_ask(monkeypatch, factory, answer)
+        monkeypatch.setattr(intent_router, "route", route)
+        async with client() as http:
+            async def ask(q=question, **options):
+                return event(await http.post("/api/v1/ask", json={
+                    "conversation_id": dest, "question": q, **options,
+                }), "done")
+            await ask()
+            assert seen[-1].references == ["episode:" + target]
+            assert seen[-1].episodes[0].teachers == ("张老师",)
+            assert "2026-05-01" in seen[-1].render()
+            await add_event(5, day + timedelta(minutes=1), "后来补录")
+            tomorrow = (day + timedelta(days=1)).date()
+            selection = dated.model_copy(update={"start_date": tomorrow, "end_date": tomorrow})
+            assert (await ask(turn_index=0))["status"] == "answered"
+            assert seen[-1].references == ["episode:" + target]
+            selection = TeacherHistoryQuery(evidence="上次", mode="latest")
+            await ask("上次查阅了哪些老师？")
+            assert seen[-1].references == ["episode:" + after]
+            selection = TeacherHistoryQuery(evidence="过去做肺部CT", mode="topic", topic="肺部CT")
+            await ask("过去做肺部CT的是哪个老师？")
+            assert seen[-1].references == ["episode:" + target, "episode:" + before]
+            selection = TeacherHistoryQuery(evidence="过去做CT%", mode="topic", topic="CT%")
+            assert (await ask("过去做CT%的是谁？"))["status"] == "insufficient_evidence"
+            assert (await ask("查哪位老师？"))["status"] == "insufficient_evidence"
+            await ask("这次不要参考我的记忆，过去做肺部CT的是哪个老师？")
+            assert not seen[-1].episodes
+            selection = dated
+            await ask("清空我的账号画像")
+            assert (await ask())["status"] == "insufficient_evidence"
+            async with factory() as session:
+                assert not await session.scalar(select(ConversationTurn).where(
+                    ConversationTurn.conversation_id == dest,
+                    ConversationTurn.request_snapshot["teacher_history_enabled"].as_boolean().is_(True),
+                ))
+
+    run_postgres(check)
+
+
+def test_history_upgrade_only_recovers_active_versions_for_the_owner(run_postgres):
+    from sqlalchemy import text
+    from app.infra.schema import ensure_schema
+    from app.modules.memory.episodes import read_teacher_history
+    from app.modules.memory.schemas import TeacherHistoryQuery
+
+    async def check(engine, factory):
+        source = await create_conversation(factory)
+        async with factory.begin() as session:
+            assert not await session.scalar(text("SELECT to_regclass('user_memory_episodes') IS NOT NULL"))
+            await session.execute(text("CREATE TABLE user_memory_episodes (turn_id integer, episode_id text)"))
+            for i in range(3):
+                turn = ConversationTurn(
+                    conversation_id=source, turn_index=i, attempt_id=str(i), question="教师资料",
+                    status="answered", teacher_ids=["a"], request_snapshot={"displayed_recommendation_ids": ["a"]},
+                    citations=[{"source_type": "teacher", "teacher_id": "a", "title": "张老师"}],
+                )
+                session.add(turn)
+                await session.flush()
+                if i < 2:  # 仅第一轮匹配。第二轮已重新生成，第三轮未开启历史回顾。
+                    await session.execute(text("INSERT INTO user_memory_episodes VALUES (:id, :key)"),
+                                          {"id": turn.id, "key": "0" if i == 0 else "old"})
+
+        await ensure_schema(engine)
+        await ensure_schema(engine)
+        async with factory.begin() as session:
+            async def lookup(owner="test-user", *, other=False, refs=None):
+                return await read_teacher_history(
+                    session, user_id=owner, conversation_id=source, previous_refs=refs,
+                    query=TeacherHistoryQuery(mode="latest", evidence="上次", other_conversation=other),
+                )
+
+            assert [row.episode_id for row in await lookup()] == ["0"]
+            assert not await lookup("another-user", refs=["episode:0"])
+            assert not await lookup(other=True)
+            assert not await lookup(refs=["episode:old"])
+            assert not await lookup(refs=[])
+            await session.execute(text("DELETE FROM conversations WHERE conversation_id = :id"), {"id": source})
+            assert not await lookup(refs=["episode:0"])
+
+    run_postgres(check)

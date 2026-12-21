@@ -11,11 +11,20 @@ import { createClientTurnId } from "../../utils/conversations";
 
 export type WorkflowModule = "team" | "channel";
 
+function requestKey(input: TeamRecommendRequest | ChannelSearchRequest, files: string[], images: string[]) {
+  const fields = "purpose" in input
+    ? [input.purpose, input.region]
+    : [input.college || null, input.plan_count ?? 3, input.existing_capabilities ?? "",
+       input.count, input.existing_teacher_ids ?? []];
+  return JSON.stringify([input.requirement, fields, files, images]);
+}
+
 export function useWorkflowSession(api: ApiClient, module: WorkflowModule, onUnauthorized: () => void, busy: boolean) {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [attachment, setAttachment] = useState<Attachment | null>(null);
-  const [images, setImages] = useState<UploadedImage[]>([]);
+  const [images, setImages] = useState<Pick<UploadedImage, "image_id" | "filename" | "url">[]>([]);
+  const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   const [mediaError, setMediaError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -99,6 +108,7 @@ export function useWorkflowSession(api: ApiClient, module: WorkflowModule, onUna
   }
 
   function startNew() {
+    pending.current = null;
     version.current += 1;
     setOpening(false);
     setConversationId(null);
@@ -108,27 +118,50 @@ export function useWorkflowSession(api: ApiClient, module: WorkflowModule, onUna
     setMediaError("");
   }
 
-  async function requestContext(): Promise<WorkflowRequestContext> {
-    return {
-      conversation_id: await ensureConversation(),
-      client_turn_id: createClientTurnId(),
-      attachment_ids: attachment?.status === "ready" ? [attachment.attachment_id] : [],
-      image_ids: images.map(item => item.image_id),
+  function selectRetry(turn: ConversationTurn | null) {
+    pending.current = null;
+    if (!turn?.client_turn_id || !turn.workflow_input || turn.workflow_result ||
+        !(turn.error || turn.answer?.status === "pending" || turn.answer?.status === "failed")) return;
+    const restored = turn.image_urls.map((url, i) => ({
+      image_id: url.split("/").pop()!, url, filename: "图片 " + (i + 1),
+    }));
+    setImages(restored);
+    pending.current = {
+      fingerprint: requestKey(turn.workflow_input, turn.attachments.map(a => a.attachment_id),
+                              restored.map(item => item.image_id)),
+      key: turn.client_turn_id,
     };
   }
 
+  async function requestContext(input: TeamRecommendRequest | ChannelSearchRequest): Promise<WorkflowRequestContext> {
+    const id = await ensureConversation();
+    const files = attachment?.status === "ready" ? [attachment.attachment_id] : [];
+    const imageIds = images.map(item => item.image_id);
+    const fingerprint = requestKey(input, files, imageIds);
+    if (pending.current?.fingerprint !== fingerprint) {
+      pending.current = { fingerprint, key: createClientTurnId() };
+    }
+    return { conversation_id: id, client_turn_id: pending.current.key, attachment_ids: files, image_ids: imageIds };
+  }
+
   function recordTurn(input: TeamRecommendRequest | ChannelSearchRequest, result: TeamPlan | ChannelSearchResult) {
-    setTurns(current => [...current, {
-      client_turn_id: input.client_turn_id,
-      question: input.requirement,
-      college: "college" in input ? input.college || "" : "",
-      attachments: attachment?.status === "ready" ? [{
-        attachment_id: attachment.attachment_id, filename: attachment.filename,
-      }] : [],
-      image_urls: images.map(item => item.url),
-      workflow_input: input,
-      workflow_result: result,
-    }]);
+    pending.current = null;
+    setTurns(current => {
+      const index = current.findIndex(turn => turn.client_turn_id === input.client_turn_id);
+      const completed: ConversationTurn = {
+        turn_id: current[index]?.turn_id,
+        client_turn_id: input.client_turn_id,
+        question: input.requirement,
+        college: "college" in input ? input.college || "" : "",
+        attachments: attachment?.status === "ready" ? [{
+          attachment_id: attachment.attachment_id, filename: attachment.filename,
+        }] : [],
+        image_urls: images.map(item => item.url),
+        workflow_input: input,
+        workflow_result: result,
+      };
+      return index < 0 ? [...current, completed] : current.map((turn, i) => i === index ? completed : turn);
+    });
     setImages([]);
   }
 
@@ -216,7 +249,7 @@ export function useWorkflowSession(api: ApiClient, module: WorkflowModule, onUna
   return {
     conversationId, turns, attachment, images, uploading, opening, dragging, mediaError, dropHandlers,
     blocked: uploading || opening || parsing || attachment?.status === "failed",
-    startNew, openConversation, requestContext, recordTurn, addFiles, removeAttachment,
+    startNew, openConversation, selectRetry, requestContext, recordTurn, addFiles, removeAttachment,
     removeImage: (id: string) => setImages(items => items.filter(item => item.image_id !== id)),
   };
 }

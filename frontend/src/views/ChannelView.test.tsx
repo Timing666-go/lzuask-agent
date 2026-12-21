@@ -128,3 +128,29 @@ it("searches for a short research topic without filters and shows missing public
   expect(within(companies).queryByRole("link")).toBeNull();
 });
 
+
+it("重新打开失败的渠道任务时沿用原轮次和图片，完成后替换失败记录", async () => {
+  const conversation = {
+    conversation_id: "conv_retry", module: "channel", title: "重试渠道",
+    created_at: "2026-12-09T03:00:00Z", updated_at: "2026-12-09T03:30:00Z", turn_count: 1,
+  };
+  const input = { requirement: "电池中试", purpose: null, region: "" };
+  const searchChannels = vi.fn().mockResolvedValue({ warnings: [], companies: [] });
+  const api = {
+    searchChannels, listConversations: async () => [conversation], getActiveAttachment: async () => null,
+    getConversation: async () => ({ ...conversation, turns: [{
+      turn_id: 5, client_turn_id: "retry-key", question: input.requirement, attachments: [],
+      image_urls: ["/api/v1/images/img_old"], workflow_input: input, error: "整理超时",
+    }] }),
+  } as unknown as ApiClient;
+  const user = userEvent.setup();
+  render(<ChannelView api={api} onUnauthorized={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "历史对话" }));
+  await user.click(await screen.findByRole("button", { name: /^重试渠道/ }));
+  await user.click(screen.getByRole("button", { name: "查找合作企业" }));
+  await waitFor(() => expect(searchChannels).toHaveBeenCalledWith({
+    ...input, conversation_id: "conv_retry", client_turn_id: "retry-key", attachment_ids: [], image_ids: ["img_old"],
+  }));
+  expect(screen.getByText("本会话记录（1 轮）")).toBeTruthy();
+  expect(screen.queryByText("整理超时")).toBeNull();
+});

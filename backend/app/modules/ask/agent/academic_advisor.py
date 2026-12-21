@@ -22,7 +22,8 @@ from pydantic import ValidationError
 from app.modules.ask.agent.output import TeacherIdRedactor, stream_answer
 from app.modules.ask.agent.prompts import RESPONSE_STYLE_RULES, TEACHER_MEMORY_RULES, build_system_prompt
 from app.modules.ask.agent.recommendations import RECOMMENDATION_PROMPT, RecommendationDraft, pack_evidence, render_recommendations
-from app.modules.ask.agent.schemas import LzuAgentContext, LzuAgentState
+from app.modules.ask.agent.schemas import EvidenceCollector, LzuAgentContext, LzuAgentState
+from app.modules.conversation.recovery import Step
 from app.modules.ask.agent.tools import (
     get_teacher_detail,
     retrieve_teacher_kb,
@@ -96,8 +97,9 @@ def _request_question(
         question += f"\n指定教师 ID：{', '.join(scope.teacher_ids)}"
     if context.missing_teacher_names:
         question += f"\n目录查无的老师：{'、'.join(context.missing_teacher_names)}"
-    if context.recommendation_limit is not None:
-        question += f"\n额外推荐人数上限：{context.recommendation_limit}"
+    if context.wants_recommendations:
+        if context.recommendation_limit is not None:
+            question += f"\n额外推荐人数上限：{context.recommendation_limit}"
         if context.named_teacher_ids and public is None:
             question += f"\n点名查询的教师 ID：{', '.join(context.named_teacher_ids)}"
             briefs = "\n".join(source["excerpt"] for source in context.collector.citations_by_id.values())
@@ -244,6 +246,18 @@ def init_academic_advisor():
         get_stream_writer()(("progress", {"stage": "retrieving"}))
         history = [] if ctx.new_topic else state["messages"][:-1]
         messages = [*history, _request_question(state, ctx)]
+        checkpoint = Step(
+            "ask.evidence", ctx.lookup_scope, ctx.named_teacher_ids, ctx.memory.references,
+            ctx.paper_year_from, ctx.excluded_recommendation_ids, ctx.directory_only, ctx.cross_check,
+            ctx.recommend_list, ctx.recommendation_limit, ctx.new_topic, ctx.collector.citations_by_id,
+        )
+        if saved := checkpoint.load():
+            # 引用与补充材料的先后顺序参与同分排序，不能依赖 JSONB 对象的键顺序。
+            ctx.collector = EvidenceCollector(**{
+                **saved, "citations_by_id": dict(saved["citations_by_id"]),
+                "supplemental_by_id": dict(saved["supplemental_by_id"]),
+            })
+            return {}
         timeout = settings.app.ask_timeout_seconds * 0.6
         ctx.research_deadline = asyncio.get_running_loop().time() + timeout
         try:
@@ -256,13 +270,24 @@ def init_academic_advisor():
         except (TimeoutError, APITimeoutError):
             ctx.tool_errors.append(AppError("RESEARCH_TIMEOUT", "教师查证超时，请稍后重试。", 504))
         finish_research(ctx)
+        # 仅保存作答、引用校验所需的完整证据；重试仍重新检查附件、画像和教师范围。
+        if not ctx.incomplete_evidence and (ctx.collector.evidence_by_id or ctx.collector.supplemental_by_id):
+            await checkpoint.save({
+                "citations_by_id": list(ctx.collector.citations_by_id.items()),
+                "supplemental_by_id": list(ctx.collector.supplemental_by_id.items()),
+                "evidence_by_id": ctx.collector.evidence_by_id,
+                "evidence_meta_by_id": ctx.collector.evidence_meta_by_id,
+                "known_teacher_ids": ctx.collector.known_teacher_ids,
+                "used_teacher_tools": ctx.collector.used_teacher_tools,
+                "used_attachment_tools": ctx.collector.used_attachment_tools,
+            })
         return {}
 
     async def write_answer(state: LzuAgentState, runtime: Runtime[LzuAgentContext]) -> dict:
         ctx = runtime.context
         public = TeacherIdRedactor(ctx.answer_teacher_ids)
         extra = skill("teacher-evidence") if ctx.cross_check or len(ctx.named_teacher_ids) > 1 else ""
-        if ctx.recommendation_limit is not None:
+        if ctx.wants_recommendations:
             budget = node_budget("ask.recommend") - recommendation_overhead - estimate_text_tokens(extra) - 16
             question = _request_question(state, ctx, public=public)
             evidence_budget = min(24000, max(0, budget - message_tokens(question) - 800))
@@ -310,7 +335,7 @@ def init_academic_advisor():
                 candidate = offered.get(selection.citation_id)
                 if candidate and not candidate.is_named and candidate.teacher_id not in displayed:
                     displayed.append(candidate.teacher_id)
-                if len(displayed) >= ctx.recommendation_limit:
+                if ctx.recommendation_limit is not None and len(displayed) >= ctx.recommendation_limit:
                     break
             ctx.recommended_teacher_ids = displayed
             ctx.collector.citations_by_id = {

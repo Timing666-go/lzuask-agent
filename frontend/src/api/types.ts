@@ -479,6 +479,7 @@ export interface ProjectSearchResult {
 export type ProposalSectionId = string;
 export interface OutlineItem { title: string; point: string }
 export interface PendingOutline {
+  resume_client_turn_id?: string;
   outline_token: string; sections: OutlineItem[]; base_revision: number;
   inputs: ProposalInput; attachments: {attachment_id: string; filename: string}[];
 }

@@ -148,7 +148,7 @@ def test_directory_hit_can_recover_first_miss_and_comparisons_require_both():
 
 def test_live_samples_are_runnable_and_separated_from_replay():
     live = load_cases(["team","channel"], live=True)
-    assert len(live) == 4
+    assert len(live) == 6
     assert all("drafts" not in c.input for c in live)
     assert not set(c.id for c in live).intersection(c.id for c in load_cases())
 

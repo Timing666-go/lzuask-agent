@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.context_budget import budgeted
 from app.modules.conversation.history import History, load_history, schedule_summary
 from app.core.exceptions import AppError
+from app.core.redaction import RedactionBuffer, redact_answer, redact_text
 from app.core.logging import get_logger
 from app.core.metrics import DB_ACQUIRE, ModelMetrics
 from app.core.streaming import EmitEvent, stream_events
@@ -25,12 +26,13 @@ from app.modules.ask.schemas import AskRequest
 from app.modules.attachment.service import AttachmentService
 from app.modules.conversation.models import COMPLETED_TURN_STATUSES, ConversationTurn
 from app.modules.conversation.service import ConversationService
+from app.modules.conversation.recovery import execution_steps
 from app.modules.image.service import load_image_inputs
 from app.modules.memory.context import MemorySelection
-from app.modules.memory.episodes import EpisodeIndex
+from app.modules.memory.episodes import read_teacher_history
 from app.modules.memory.extraction import memory_command, skip_profile
-from app.modules.memory.retrieval import is_teacher_history_question, needs_teacher_history, retrieve_user_context
-from app.modules.memory.schemas import MemoryCommand, MemoryItem, MemorySource
+from app.modules.memory.retrieval import retrieve_user_context
+from app.modules.memory.schemas import MemoryCommand, MemoryEpisode, MemoryItem, MemorySource, TeacherHistoryQuery
 from app.modules.memory.service import apply_memory_command, read_profile
 from app.modules.teacher.scope import TeacherScope
 from app.rag.retriever import HybridRRFRetriever
@@ -52,13 +54,11 @@ class AskService:
         stateless_agent: CompiledStateGraph,
         *,
         retriever: HybridRRFRetriever,
-        episode_index: EpisodeIndex | None = None,
     ) -> None:
         self.session = session
         self.agent = agent
         self.stateless_agent = stateless_agent
         self.retriever = retriever
-        self.episode_index = episode_index
 
     async def prepare_and_stream(
         self, user_id: str, request_id: str, body: AskRequest,
@@ -89,7 +89,7 @@ class AskService:
 
             async def replay(emit: EmitEvent) -> dict:
                 await emit("start", {"request_id": request_id, "route": answer["route"], "turn_id": answer["turn_id"]})
-                return answer
+                return redact_answer(answer)
 
             return AskStream(stream_events(replay, request_id, track_ask=True, replay=True))
 
@@ -136,20 +136,22 @@ class AskService:
         profile_items: tuple[MemoryItem, ...] = ()
         skip_memory = skip_profile(question)
         previous_refs = snapshot.get("memory_refs", []) if turn else None
-        use_episodes = command is None and mode != "general" and not skip_memory and needs_teacher_history(
-            question, has_local_teachers=any(prior.teacher_ids for prior in history),
-        )
         if command is None and not skip_memory and previous_refs != []:
             profile_items = tuple(await read_profile(self.session, user_id))
             memory = await retrieve_user_context(
                 self.session, user_id, question,
                 allow_teacher_profile=mode != "general",
-                use_episodes=use_episodes,
-                episode_index=self.episode_index,
-                conversation_id=conversation_id or "",
                 previous_refs=previous_refs,
                 profile_items=profile_items,
             )
+
+        async def load_history_teachers(query: TeacherHistoryQuery) -> tuple[MemoryEpisode, ...]:
+            async with AsyncSessionFactory() as session:
+                return await read_teacher_history(
+                    session, user_id=user_id, query=query, previous_refs=previous_refs,
+                    conversation_id=conversation_id or "",
+                )
+
         context = LzuAgentContext(
             user_id=user_id,
             conversation_id=conversation_id or "",
@@ -159,7 +161,7 @@ class AskService:
             memory=memory,
             profile_candidates=profile_items if turn is None and mode != "general" else (),
             skip_memory=skip_memory,
-            needs_teacher_history=use_episodes,
+            load_teacher_history=load_history_teachers,
             attachment_ids=[item.attachment_id for item in context_attachments],
             attachment_filenames=[item.filename for item in context_attachments],
             image_ids=list(image_ids),
@@ -209,7 +211,8 @@ class AskService:
         else:
             await self.session.rollback()
 
-        return self._build_stream(request_id, messages, context, attempt, source, command, window)
+        return self._build_stream(request_id, messages, context, attempt, source, command, window,
+                                  [item.index_key or item.attachment_id for item in context_attachments])
 
     def _build_stream(
         self,
@@ -220,6 +223,7 @@ class AskService:
         source: MemorySource,
         command: MemoryCommand | None,
         window: History,
+        attachment_versions: list[str],
     ) -> AskStream:
         settled = False
 
@@ -254,7 +258,12 @@ class AskService:
                     await emit("start", start)
                     question = messages[-1].text
                     # 整项删除有精确指令入口。其他画像操作经问答图路由后交给同一个画像服务。
-                    result = await self._run_graph(messages, context, emit) if command is None else None
+                    async with execution_steps(
+                        self.session, attempt, "ask", context.mode, context.teacher_scope,
+                        context.previous_constraints, attachment_versions, context.image_ids,
+                        [msg.text for msg in messages],
+                    ):
+                        result = await self._run_graph(messages, context, emit) if command is None else None
                     routed_action = context.profile_action
                     profile_command = command or (routed_action.command if routed_action else None)
                     if attempt is not None or profile_command is not None:
@@ -265,7 +274,7 @@ class AskService:
                                     field=routed_action.field if routed_action else None,
                                 )
                                 result = {
-                                    "status": "answered", "route": "general", "answer": answer,
+                                    "status": "answered", "route": "general", "answer": redact_text(answer),
                                     "teacher_ids": [], "citations": [],
                                 }
                             else:
@@ -286,7 +295,7 @@ class AskService:
                                     memory_refs=context.memory.references,
                                     remember_teacher_event=(
                                         profile_command is None and context.mode != "general" and not context.skip_memory
-                                        and not is_teacher_history_question(question)
+                                        and not context.needs_teacher_history
                                     ),
                                 )
                                 if not saved:
@@ -334,6 +343,7 @@ class AskService:
             config["configurable"] = {"thread_id": ask_thread_id(context.conversation_id)}
             durability = "exit"
         final: dict = {}
+        buffer = RedactionBuffer()
         async with aclosing(agent.astream(
             {"messages": messages},
             config=config,
@@ -347,6 +357,11 @@ class AskService:
                     final = part["data"]
                 elif part["type"] == "custom":
                     event, payload = part["data"]
+                    if event == "delta":
+                        text = buffer.feed(payload["text"])
+                        if not text:
+                            continue
+                        payload = {**payload, "text": text}
                     await emit(event, payload)
 
         if context.profile_action is not None:
@@ -354,11 +369,13 @@ class AskService:
         answer = final.get("verified_answer") or ""
         if not answer:
             raise AppError("EMPTY_MODEL_RESPONSE", "模型暂未生成可用回答，请重试。", 502)
-        return {
+        if tail := buffer.flush():
+            await emit("delta", {"text": tail})
+        return redact_answer({
             "status": final.get("verified_status") or "answered",
             "route": final.get("route") or "general",
             "answer": answer,
             "citations": final.get("verified_citations") or [],
             "teacher_ids": final.get("verified_teacher_ids") or [],
             "output_incomplete": bool(final.get("output_incomplete") or context.output_incomplete),
-        }
+        })

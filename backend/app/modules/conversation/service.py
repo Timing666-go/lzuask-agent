@@ -2,17 +2,18 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.exceptions import AppError
+from app.core.redaction import redact_answer, redact_fields
 from app.infra.checkpointer import ask_thread_id
 from app.modules.auth.service import lock_active_account
-from app.modules.conversation.models import COMPLETED_TURN_STATUSES, Conversation, ConversationTurn
+from app.modules.conversation.models import COMPLETED_TURN_STATUSES, Conversation, ConversationTurn, TurnStep
 from app.modules.conversation.schemas import ConversationModule
-from app.modules.memory.models import UserMemoryEpisode, UserMemoryJob
+from app.modules.memory.models import UserMemoryJob
 
 
 def _iso(dt: datetime) -> str:
@@ -134,14 +135,14 @@ class ConversationService:
                 "turn_id": t.id,
                 "question": t.question,
                 "college": t.college or "",
-                "answer": {
+                "answer": redact_answer({
                     "status": t.status,
                     "route": t.route or "",
                     "answer": t.answer_text or "",
                     "teacher_ids": t.teacher_ids or [],
                     "citations": t.citations or [],
                     "output_incomplete": bool((t.workflow_result or {}).get("output_incomplete")),
-                },
+                }),
                 "image_urls": t.image_urls or [],
                 "attachments": t.attachments or [],
             }
@@ -151,7 +152,7 @@ class ConversationService:
                 item["error"] = t.error
             if conv.module != "ask":
                 item["workflow_input"] = (t.request_snapshot or {}).get("workflow_input", {})
-                item["workflow_result"] = t.workflow_result
+                item["workflow_result"] = redact_fields(conv.module, t.workflow_result)
             turn_payloads.append(item)
 
         return {
@@ -290,12 +291,6 @@ class ConversationService:
                 client_turn_id=client_turn_id,
             )
             self.session.add(turn)
-        else:
-            # 本轮重新生成时，下线上次回答的事件版本并唤醒索引清理。
-            await self.session.execute(
-                update(UserMemoryEpisode).where(UserMemoryEpisode.turn_id == turn.id)
-                .values(turn_id=None, index_due_at=func.now())
-            )
 
         turn.question = question
         turn.college = college
@@ -352,10 +347,13 @@ class ConversationService:
                 ConversationTurn.id == turn_id,
                 ConversationTurn.status == "pending",
                 ConversationTurn.attempt_id == attempt_id,
-            )
+            ).with_for_update()
         )
         if turn is None:
             return False
+        if status in COMPLETED_TURN_STATUSES:
+            # 先锁轮次，确保最后一次并行写入不会落在清理之后。
+            await self.session.execute(delete(TurnStep).where(TurnStep.turn_id == turn_id))
         turn.status = status
         turn.route = route
         turn.answer_text = answer_text
@@ -378,8 +376,7 @@ class ConversationService:
                 insert(UserMemoryJob).values(turn_id=turn.id).on_conflict_do_nothing()
             )
         if remember_teacher_event and status == "answered" and route in ("rag", "mixed") and teacher_ids and citations:
-            await self.session.execute(
-                insert(UserMemoryEpisode).values(episode_id=attempt_id, turn_id=turn.id).on_conflict_do_nothing()
-            )
+            # 仅在原轮次标记允许回顾。重新生成会覆盖快照，删除会话会级联删除轮次。
+            turn.request_snapshot = {**(turn.request_snapshot or {}), "teacher_history_enabled": True}
         await self.session.commit()
         return True

@@ -34,6 +34,7 @@ class CompanyDraft(BaseModel):
     business_scope: str = ""
     research_need_quote: str = ""
     parent_group: str = ""
+    parent_quote: str = Field(default="", description="同时包含公司名及其所属集团名、明确隶属关系的连续原文")
     source_ids: list[int] = Field(default_factory=list)
 
 

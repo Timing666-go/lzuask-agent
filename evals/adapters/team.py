@@ -67,7 +67,8 @@ def measure(data, trace, result):
     first = groups[0] if groups else []
     snapshot = result.get("pre_replan")
     rosters = [sorted(m.teacher_id for m in group) for group in groups]
-    calls = [e for e in trace.events if e.get("tool")]
+    # GraphTrace 用 True 标记工具调用。底层重试日志的 tool 是工具名，不能重复计数。
+    calls = [e for e in trace.events if e.get("tool") is True]
     return dict(status=result["status"], count=len(first), roster=[m.teacher_id for m in first],
                 assignments=[[(m.role_id, m.teacher_id, m.chunk_id) for m in g] for g in groups],
                 plans=len(groups), unique=len({tuple(r) for r in rosters}) == len(rosters)
@@ -75,7 +76,8 @@ def measure(data, trace, result):
                 evidence=all(result["offered_evidence"].get((m.role_id, m.teacher_id, m.chunk_id)) == m.evidence_quote
                              for g in groups for m in g),
                 tool_calls=len(calls), repairs=result.get("repair_count", 0),
-                initial_roles=sorted(e["args"]["role_id"] for e in calls[:data["count"]]
+                planned_count=len(result.get("roles", [])),
+                initial_roles=sorted(e["args"]["role_id"] for e in calls[:len(result.get("roles", []))]
                                      if e["node"] == "search_teacher_evidence"),
                 replan=bool(snapshot), initial_count=len(snapshot.drafts[0].recommendations) if snapshot else len(first),
                 restored=bool(snapshot and result["roles"] == snapshot.roles and result["drafts"] == snapshot.drafts
